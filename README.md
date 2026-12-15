@@ -2,14 +2,13 @@
 
 [简体中文](README.zh-CN.md)
 
-Go with mature proxy engines. Xray and Hysteria2 are the initial adapter candidates. An Outpost starts independently and can pair with one or more Hubs. It owns its proxy endpoints, configuration, credentials, and resources.
-
-This repository is in initialization and architecture design. Implementation and releases are pending.
+Outpost is a Rust service that manages its proxy endpoints, local Hub grants, and client credentials. It uses Hysteria2 for UDP and Xray VLESS with REALITY for TCP. It starts independently and admits clients only when their authorization applies.
 
 ## Design
 
 - [Product design overview](docs/design.md)
-- [Public architecture draft](https://github.com/ftlnav/ftlnav-spec/blob/main/docs/architecture.md)
+- [Linux x86_64 installation and operations](docs/install.md)
+- [Shared federation v1 contract](https://github.com/ftlnav/ftlnav-spec/blob/main/docs/federation-v1.md)
 
 ## License
 

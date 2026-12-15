@@ -13,3 +13,4 @@ Desktop.ini
 
 # Development output and local data
 /bin/
+/target/
