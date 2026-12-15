@@ -12,13 +12,22 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use crate::operations::Protocol;
 use ftlnav_spec::{ClientParameters, Endpoint, EndpointHealth, Secret};
 
 pub(crate) const DEFAULT_BIND: &str = "127.0.0.1:18443";
 use ftlnav_spec::{DEFAULT_LEASE_SECS, DEFAULT_SYNC_SECS};
 
 #[derive(Args, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct InitArgs {
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        help = "Protocols to enable; omit executable paths to use verified releases"
+    )]
+    pub protocols: Option<Vec<Protocol>>,
     #[arg(long)]
     pub name: Option<String>,
     #[arg(long)]
@@ -228,7 +237,7 @@ fn required(option: Option<String>, flag: &str) -> Result<String> {
 fn absolute_file(path: &Path, kind: &str) -> Result<PathBuf> {
     let metadata = fs::metadata(path).with_context(|| format!("cannot read {kind}"))?;
     ensure!(metadata.is_file(), "{kind} must be a regular file");
-    fs::canonicalize(path).with_context(|| format!("cannot resolve {kind}"))
+    std::path::absolute(path).with_context(|| format!("cannot resolve {kind}"))
 }
 
 fn core_executable(path: &Path, core_name: &str) -> Result<PathBuf> {
@@ -266,7 +275,7 @@ fn ports(bind: Option<SocketAddr>, advertised: Option<u16>) -> Result<(SocketAdd
     Ok((bind, advertised))
 }
 
-fn host(value: &str) -> Result<String> {
+pub fn host(value: &str) -> Result<String> {
     let value = value
         .strip_prefix('[')
         .and_then(|v| v.strip_suffix(']'))
@@ -304,6 +313,23 @@ fn validate_target(value: &str) -> Result<String> {
     let port = port.parse::<u16>().context("invalid REALITY target port")?;
     ensure!(port != 0, "REALITY target port must be nonzero");
     Ok(format!("{hostname}:{port}"))
+}
+
+pub fn renew_identity(config: &mut Config) -> Result<()> {
+    config.instance_id = Uuid::new_v4();
+    for endpoint in &mut config.endpoints {
+        endpoint.id = Uuid::new_v4();
+        if let EngineConfig::XrayReality {
+            private_key,
+            public_key,
+            short_id,
+            ..
+        } = &mut endpoint.core
+        {
+            (*private_key, *public_key, *short_id) = reality_identity()?;
+        }
+    }
+    Ok(())
 }
 
 fn reality_identity() -> Result<(Secret, String, String)> {

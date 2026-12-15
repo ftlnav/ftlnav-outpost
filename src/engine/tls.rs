@@ -19,42 +19,9 @@ pub async fn validate_material(endpoint: &EndpointConfig, probe_reality: bool) -
             trust_ca,
             ..
         } => {
-            valid_server_name(server_name)?;
-            let mut certificate_check = openssl();
-            certificate_check
-                .args([
-                    "verify",
-                    "-purpose",
-                    "sslserver",
-                    "-verify_hostname",
-                    server_name,
-                    "-untrusted",
-                ])
-                .arg(certificate);
-            ca(&mut certificate_check, trust_ca.as_deref());
-            certificate_check.arg(certificate);
-            checked_output(
-                certificate_check,
-                None,
-                "validate Hysteria TLS chain and hostname",
-            )
-            .await?;
-
-            let mut extract_public = openssl();
-            extract_public
-                .args(["x509", "-pubkey", "-noout", "-in"])
-                .arg(certificate);
-            let public =
-                checked_output(extract_public, None, "read certificate public key").await?;
-            let mut extract_key = openssl();
-            extract_key
-                .args(["pkey", "-pubout", "-passin", "pass:", "-in"])
-                .arg(key);
-            let key = checked_output(extract_key, None, "read TLS key public component").await?;
-            ensure!(
-                public.stdout == key.stdout,
-                "Hysteria TLS key does not match its certificate"
-            );
+            ftlnav_ops::certificate::verify(certificate, key, trust_ca.as_deref(), server_name)
+                .await
+                .context("validate Hysteria2 TLS identity")?;
         }
         EngineConfig::XrayReality {
             target,

@@ -74,6 +74,27 @@ impl EngineFleet {
         }
     }
 
+    pub fn metrics(&self) -> Vec<serde_json::Value> {
+        self.slots.values().map(|slot| {
+            let pid = slot.child.as_ref().and_then(Child::id);
+            let rss_kib = pid.and_then(|pid| {
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+                status.lines().find_map(|line| {
+                    line.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse::<u64>().ok()
+                })
+            });
+            let cpu_ticks = pid.and_then(|pid| {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let (_, fields) = stat.rsplit_once(") ")?;
+                let mut fields = fields.split_whitespace().skip(11);
+                let user = fields.next()?.parse::<u64>().ok()?;
+                let system = fields.next()?.parse::<u64>().ok()?;
+                user.checked_add(system)
+            });
+            json!({"endpoint_id": slot.endpoint.id, "pid": pid, "rss_kib": rss_kib, "cpu_ticks": cpu_ticks})
+        }).collect()
+    }
+
     pub async fn shutdown(&mut self) {
         for slot in self.slots.values_mut() {
             let _ = slot.stop().await;

@@ -7,6 +7,8 @@ mod engine;
 #[cfg(target_os = "linux")]
 mod federation;
 #[cfg(target_os = "linux")]
+mod operations;
+#[cfg(target_os = "linux")]
 mod service;
 #[cfg(target_os = "linux")]
 mod store;
@@ -21,18 +23,17 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod cli {
-    use super::{app::Command, config, engine, service, store, terminal};
+    use super::{app::Command, config, operations, service, store, terminal};
     use anyhow::{Context, Result, bail, ensure};
     use clap::{Parser, Subcommand};
+    use ftlnav_ops::invitation::Invitation;
+    use ftlnav_ops::{
+        command::{self, BackupAction, CertificateAction, ServiceAction, Update},
+        instance::{Layout, Product},
+    };
     use ftlnav_spec::{EndpointHealth, Secret};
     use serde_json::{Value, json};
-    use std::{
-        fs::OpenOptions,
-        io::Read,
-        net::{TcpListener, UdpSocket},
-        os::unix::fs::{OpenOptionsExt, PermissionsExt},
-        path::{Path, PathBuf},
-    };
+    use std::path::{Path, PathBuf};
     use uuid::Uuid;
 
     #[derive(Parser)]
@@ -44,6 +45,10 @@ mod cli {
     struct Options {
         #[arg(long, global = true)]
         data_dir: Option<PathBuf>,
+        #[arg(long, global = true)]
+        instance: Option<String>,
+        #[arg(long, global = true)]
+        profile: Option<PathBuf>,
         #[arg(long, global = true)]
         json: bool,
         #[command(subcommand)]
@@ -58,6 +63,8 @@ mod cli {
             inputs: Box<config::InitArgs>,
             #[arg(long)]
             yes: bool,
+            #[arg(long)]
+            install_service: bool,
         },
         /// Show local runtime and endpoints.
         Status,
@@ -75,15 +82,49 @@ mod cli {
         Doctor,
         /// Run this Outpost in the foreground.
         Serve,
-        /// Show native update guidance.
-        Update,
-        /// Show how to remove only this instance.
-        Uninstall,
+        /// Discover installed named and legacy instances.
+        Instances,
+        /// Manage and verify upstream core versions.
+        Core {
+            #[command(subcommand)]
+            action: operations::CoreAction,
+        },
+        /// Manage TLS certificates for this instance.
+        Cert {
+            #[command(subcommand)]
+            action: CertificateAction,
+        },
+        /// Manage the instance's own systemd user unit.
+        Service {
+            #[command(subcommand)]
+            action: ServiceAction,
+        },
+        /// Back up instance settings or restore with fresh identities.
+        Backup {
+            #[command(subcommand)]
+            action: BackupAction,
+        },
+        /// Verify and install a candidate for this instance or roll back.
+        Update(Update),
+        /// Remove the selected instance's managed unit while retaining its state.
+        Uninstall {
+            #[arg(long)]
+            yes: bool,
+        },
     }
 
     #[derive(Subcommand)]
     enum EndpointAction {
         List,
+        Edit {
+            id: Uuid,
+            #[arg(long)]
+            bind: Option<std::net::SocketAddr>,
+            #[arg(long)]
+            advertise_host: Option<String>,
+            #[arg(long)]
+            advertise_port: Option<u16>,
+        },
     }
 
     #[derive(Subcommand)]
@@ -91,9 +132,9 @@ mod cli {
         List,
         Join {
             #[arg(long)]
-            origin: String,
+            origin: Option<String>,
             #[arg(long)]
-            hub_id: Uuid,
+            hub_id: Option<Uuid>,
             #[arg(long)]
             invite_file: Option<PathBuf>,
             #[arg(long)]
@@ -116,6 +157,7 @@ mod cli {
     pub async fn run() -> Result<()> {
         let options = Options::parse();
         let structured = options.json;
+        let interactive = !structured && terminal::interactive();
         let result = execute(options).await;
         if structured {
             match result {
@@ -127,13 +169,23 @@ mod cli {
                 }
             }
         } else if let Some(value) = result? {
-            println!("{}", serde_json::to_string_pretty(&value)?);
+            if interactive {
+                terminal::summary(&value);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            }
         }
         Ok(())
     }
 
     async fn execute(options: Options) -> Result<Option<Value>> {
-        let root = options.data_dir.unwrap_or_else(default_data_dir);
+        let layout = Layout::resolve(
+            Product::Outpost,
+            options.instance.as_deref(),
+            options.data_dir,
+        )?;
+        let root = &layout.state;
+        let profile = options.profile.as_deref();
         let can_prompt = !options.json && terminal::interactive();
         let action = match options.action {
             Some(action) => action,
@@ -142,166 +194,339 @@ mod cli {
                 Some(terminal::MenuAction::Init) => Action::Init {
                     inputs: Box::default(),
                     yes: false,
+                    install_service: false,
                 },
                 Some(terminal::MenuAction::Status) => Action::Status,
                 Some(terminal::MenuAction::Endpoint) => Action::Endpoint { action: None },
                 Some(terminal::MenuAction::Hub) => Action::Hub { action: None },
+                Some(terminal::MenuAction::Service) => {
+                    let Some(action) = terminal::service_action()? else {
+                        return Ok(None);
+                    };
+                    Action::Service { action }
+                }
                 Some(terminal::MenuAction::Doctor) => Action::Doctor,
             },
             None => Action::Status,
         };
         let result = match action {
-            Action::Init { inputs, yes } => {
+            Action::Init {
+                inputs,
+                yes,
+                install_service,
+            } => {
                 ensure!(
                     !root.join("instance.json").exists(),
                     "this Outpost is already initialized"
                 );
-                let inputs = if inputs.name.is_none() && can_prompt && !yes {
-                    let Some(answers) = terminal::wizard()? else {
+                ensure!(
+                    yes || can_prompt,
+                    "noninteractive initialization requires --yes"
+                );
+                let defaults = layout.profiles(profile)?;
+                let mut inputs = defaults.init(*inputs)?;
+                if can_prompt && !yes {
+                    let Some(answers) = terminal::wizard(inputs)? else {
                         return Ok(None);
                     };
-                    answers
-                } else {
-                    *inputs
-                };
-                let config = config::build(inputs)?;
-                for endpoint in &config.endpoints {
-                    match &endpoint.core {
-                        config::EngineConfig::Hysteria2 { .. } => {
-                            UdpSocket::bind(endpoint.bind)
-                                .context("Hysteria2 UDP listener unavailable")?;
-                        }
-                        config::EngineConfig::XrayReality { .. } => {
-                            TcpListener::bind(endpoint.bind)
-                                .context("Xray TCP listener unavailable")?;
-                        }
-                    }
-                    engine::check_endpoint(endpoint).await?;
+                    inputs = answers;
                 }
+                let install_service = if can_prompt && !yes && !install_service {
+                    let Some(answer) = terminal::confirm(
+                        "Install and start this instance as a systemd user service?",
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    answer
+                } else {
+                    install_service
+                };
+                let installs = operations::needs_provision(&inputs);
+                if installs
+                    && !yes
+                    && terminal::confirm(
+                        "Download the selected cores or obtain the configured certificate and initialize this Outpost?",
+                    )? != Some(true)
+                {
+                    return Ok(None);
+                }
+                let needs_hysteria = inputs.hysteria.is_some()
+                    || inputs.protocols.as_ref().is_some_and(|protocols| {
+                        protocols.contains(&operations::Protocol::Hysteria2)
+                    });
+                let guided_cert = if can_prompt
+                    && !yes
+                    && needs_hysteria
+                    && inputs.tls_cert.is_none()
+                    && inputs.tls_key.is_none()
+                    && !ftlnav_ops::certificate::Certificates::new(&layout)
+                        .managed_paths()
+                        .certificate
+                        .is_file()
+                    && defaults
+                        .section::<ftlnav_ops::certificate::Options>("cert")?
+                        .method
+                        .is_none()
+                {
+                    let host = inputs
+                        .tls_server_name
+                        .as_deref()
+                        .or(inputs.advertise_host.as_deref())
+                        .context("Hysteria2 TLS hostname is required")?;
+                    let Some(options) =
+                        command::ask_acme(host, terminal::input, terminal::confirm)?
+                    else {
+                        return Ok(None);
+                    };
+                    Some(options)
+                } else {
+                    None
+                };
+                let inputs = operations::prepare(&layout, profile, inputs, guided_cert).await?;
+                let config = config::build(inputs)?;
+                operations::check(&config, true).await?;
                 let preview = json!({
                     "instance_id": config.instance_id, "name": config.name,
                     "endpoints": config.endpoints.iter().map(|endpoint| {
                         json!({"bind": endpoint.bind, "client": endpoint.published(EndpointHealth::Unknown)})
                     }).collect::<Vec<_>>()
                 });
-                if !yes {
-                    ensure!(can_prompt, "noninteractive initialization requires --yes");
+                if !yes && !installs {
                     println!("{}", serde_json::to_string_pretty(&preview)?);
                     if terminal::confirm("Write this instance configuration?")? != Some(true) {
                         return Ok(None);
                     }
                 }
-                store::create_directory(&root)?;
-                let _lock = store::service_lock(&root)?;
-                ensure!(
-                    !root.join("instance.json").exists(),
-                    "this Outpost is already initialized"
-                );
-                store::private_write(&root, "instance.json", &serde_json::to_vec_pretty(&config)?)?;
-                json!({"initialized": true, "configuration": preview, "next": "serve"})
+                store::create_directory(root)?;
+                {
+                    let _lock = store::service_lock(root)?;
+                    ensure!(
+                        !root.join("instance.json").exists(),
+                        "this Outpost is already initialized"
+                    );
+                    store::private_write(
+                        root,
+                        "instance.json",
+                        &serde_json::to_vec_pretty(&config)?,
+                    )?;
+                }
+                let managed = if install_service {
+                    Some(
+                        command::service(
+                            &layout,
+                            ServiceAction::Install {
+                                enable: true,
+                                start: true,
+                            },
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                json!({"initialized": true, "configuration": preview, "managed_service": managed})
             }
             Action::Serve => {
-                service::run(&root).await?;
+                service::run(root).await?;
                 return Ok(None);
             }
             Action::Status if !root.join("admin.sock").exists() => {
                 if root.join("instance.json").exists() {
-                    let config: config::Config = store::load_private(&root, "instance.json")?;
+                    let config: config::Config = store::load_private(root, "instance.json")?;
                     json!({"service": "stopped", "instance_id": config.instance_id, "name": config.name})
                 } else {
                     json!({"service": "uninitialized", "next": "init"})
                 }
             }
-            Action::Status => service::call(&root, Command::Status).await?,
-            Action::Endpoint { action: _ } => service::call(&root, Command::Endpoints).await?,
+            Action::Status => service::call(root, Command::Status).await?,
+            Action::Endpoint { action } => match action {
+                Some(EndpointAction::Edit {
+                    id,
+                    bind,
+                    advertise_host,
+                    advertise_port,
+                }) => {
+                    operations::edit_endpoint(&layout, id, bind, advertise_host, advertise_port)
+                        .await?
+                }
+                _ if root.join("admin.sock").exists() => {
+                    service::call(root, Command::Endpoints).await?
+                }
+                _ => {
+                    let config: config::Config = store::load_private(root, "instance.json")?;
+                    json!(
+                        config
+                            .endpoints
+                            .iter()
+                            .map(|endpoint| endpoint.published(EndpointHealth::Unknown))
+                            .collect::<Vec<_>>()
+                    )
+                }
+            },
             Action::Hub { action } => {
-                let command = match action.unwrap_or(HubAction::List) {
-                    HubAction::List => Command::List,
-                    HubAction::Join {
+                let command = match action {
+                    None if can_prompt => {
+                        let Some(command) = guided_hub(root).await? else {
+                            return Ok(None);
+                        };
+                        command
+                    }
+                    None | Some(HubAction::List) => Command::List,
+                    Some(HubAction::Join {
                         origin,
                         hub_id,
                         invite_file,
                         ca_file,
-                    } => {
-                        let invitation = match invite_file {
-                            Some(path) => read_invitation(&path)?,
-                            None if can_prompt => {
-                                let Some(value) = terminal::read_secret("Invitation token")? else {
-                                    return Ok(None);
-                                };
-                                Secret(value)
+                    }) => match invite_file {
+                        Some(path) => join_invitation(origin, hub_id, &path, ca_file)?,
+                        None if can_prompt => {
+                            let origin =
+                                origin.context("provide --origin with manual token entry")?;
+                            let hub_id =
+                                hub_id.context("provide --hub-id with manual token entry")?;
+                            let Some(token) = terminal::read_secret("Invitation token")? else {
+                                return Ok(None);
+                            };
+                            Command::Join {
+                                origin,
+                                hub_id,
+                                invitation: Secret(token),
+                                ca_file,
                             }
-                            None => bail!(
-                                "use --invite-file with a private token file in noninteractive mode"
-                            ),
-                        };
-                        Command::Join {
-                            origin,
-                            hub_id,
-                            invitation,
-                            ca_file,
                         }
-                    }
-                    HubAction::Grant {
+                        None => bail!("use --invite-file with a private invitation file"),
+                    },
+                    Some(HubAction::Grant {
                         id,
                         endpoints,
                         quota,
                         ttl_secs,
-                    } => Command::Grant {
+                    }) => Command::Grant {
                         id,
                         endpoints,
                         quota,
                         ttl_secs,
                     },
-                    HubAction::Revoke { id } => Command::Revoke { id },
+                    Some(HubAction::Revoke { id }) => Command::Revoke { id },
                 };
-                service::call(&root, command).await?
+                service::call(root, command).await?
             }
             Action::Doctor => {
-                let config: config::Config = store::load_private(&root, "instance.json")?;
-                for endpoint in &config.endpoints {
-                    engine::check_endpoint(endpoint).await?;
-                }
+                let config: config::Config = store::load_private(root, "instance.json")?;
+                operations::check(&config, false).await?;
                 json!({"configuration": "valid", "instance_id": config.instance_id,
                     "endpoint_count": config.endpoints.len(), "runtime": root.join("admin.sock").exists()})
             }
-            Action::Update => {
-                json!({"available": false, "guidance": "Use the documented archive replacement procedure."})
-            }
-            Action::Uninstall => {
-                json!({"available": false, "guidance": "Stop only this instance, then follow the documented uninstall procedure."})
-            }
+            Action::Instances => json!({"instances": layout.list()?}),
+            Action::Core { action } => operations::core(&layout, action).await?,
+            Action::Cert { action } => command::certificate(&layout, profile, action).await?,
+            Action::Service { action } => command::service(&layout, action).await?,
+            Action::Backup { action } => match action {
+                BackupAction::Create { output } => command::backup(&layout, &output)?,
+                BackupAction::Restore { input } => operations::restore(&layout, &input).await?,
+            },
+            Action::Update(update) => update.execute(&layout).await?,
+            Action::Uninstall { yes } => command::uninstall(&layout, yes).await?,
         };
         Ok(Some(result))
     }
 
-    fn default_data_dir() -> PathBuf {
-        if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
-            return PathBuf::from(path).join("ftlnav-outpost");
+    fn join_invitation(
+        origin: Option<String>,
+        hub_id: Option<Uuid>,
+        path: &Path,
+        ca_file: Option<PathBuf>,
+    ) -> Result<Command> {
+        let (bundle, raw) = Invitation::read(path)?;
+        if let Some(bundle) = bundle {
+            let parsed_id =
+                Uuid::parse_str(&bundle.hub_id).context("invalid Hub ID in invitation bundle")?;
+            let authoritative = super::federation::canonical_origin(&bundle.origin)?;
+            if let Some(origin) = origin {
+                ensure!(
+                    super::federation::canonical_origin(&origin)? == authoritative,
+                    "invitation origin mismatch"
+                );
+            }
+            ensure!(
+                hub_id.is_none_or(|id| id == parsed_id),
+                "invitation Hub ID mismatch"
+            );
+            let invitation = Secret(bundle.token);
+            super::federation::token_digest(&invitation)?;
+            return Ok(Command::Join {
+                origin: authoritative,
+                hub_id: parsed_id,
+                invitation,
+                ca_file,
+            });
         }
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".local")
-            .join("state")
-            .join("ftlnav-outpost")
+        let invitation = Secret(raw.trim().to_owned());
+        super::federation::token_digest(&invitation)?;
+        Ok(Command::Join {
+            origin: origin.context("legacy token files require --origin")?,
+            hub_id: hub_id.context("legacy token files require --hub-id")?,
+            invitation,
+            ca_file,
+        })
     }
 
-    fn read_invitation(path: &Path) -> Result<Secret> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        let metadata = file.metadata()?;
-        ensure!(
-            metadata.is_file() && metadata.permissions().mode() & 0o077 == 0,
-            "invitation must be a regular file with no group or other permissions"
-        );
-        let mut text = String::new();
-        file.take(256).read_to_string(&mut text)?;
-        let token = Secret(text.trim().to_owned());
-        super::federation::token_digest(&token)?;
-        Ok(token)
+    async fn guided_hub(root: &Path) -> Result<Option<Command>> {
+        let Some(task) = terminal::hub_task()? else {
+            return Ok(None);
+        };
+        match task {
+            terminal::HubTask::List => Ok(Some(Command::List)),
+            terminal::HubTask::Join => {
+                let Some(path) = terminal::input("Private invitation file", "", true)? else {
+                    return Ok(None);
+                };
+                let Some(ca) = terminal::input("Private Hub CA bundle (optional)", "", false)?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(join_invitation(
+                    None,
+                    None,
+                    Path::new(&path),
+                    (!ca.is_empty()).then(|| PathBuf::from(ca)),
+                )?))
+            }
+            terminal::HubTask::Grant | terminal::HubTask::Revoke => {
+                let pairs = service::call(root, Command::List).await?;
+                terminal::summary(&pairs);
+                let Some(text) = terminal::input("Relationship ID", "", true)? else {
+                    return Ok(None);
+                };
+                let id = Uuid::parse_str(&text).context("invalid relationship ID")?;
+                if task == terminal::HubTask::Revoke {
+                    return Ok(
+                        (terminal::confirm("Revoke this relationship?")? == Some(true))
+                            .then_some(Command::Revoke { id }),
+                    );
+                }
+                let endpoints = service::call(root, Command::Endpoints).await?;
+                terminal::summary(&endpoints);
+                let Some(text) = terminal::input("Endpoint IDs, separated by commas", "", true)?
+                else {
+                    return Ok(None);
+                };
+                let endpoints = text
+                    .split(',')
+                    .map(|id| Uuid::parse_str(id.trim()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let Some(quota) = terminal::input("Device quota", "32", true)? else {
+                    return Ok(None);
+                };
+                Ok(Some(Command::Grant {
+                    id,
+                    endpoints,
+                    quota: quota.parse()?,
+                    ttl_secs: 604_800,
+                }))
+            }
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 # Install FTL Nav Outpost on Linux
 
-The first-flight candidate targets GNU/Linux x86_64. Use an unprivileged service account and a distinct state directory for each instance. Install only the core binaries required by the instance. The Outpost archive contains the Outpost, documentation, its license, and an optional systemd user service template.
+FTL Nav Outpost targets GNU/Linux x86_64. Use an unprivileged service account and a distinct state directory for each instance. Install only the core binaries required by the instance. Keep the operating system's CA certificates and OpenSSL CLI available for TLS verification. The archive contains the Outpost, documentation, its license, and a systemd user service template.
 
 ## Verify and install the candidate
 
@@ -26,6 +26,49 @@ bash packaging/package.sh ../outpost-artifacts
 ```
 
 The archive name and BUILD-INFO record the checked-out source commit. Use the accompanying SHA-256 to verify the artifact's bytes. The archive normalizes file timestamps and ownership. Byte-for-byte rebuilds also depend on the host linker and native build inputs.
+
+## Configure a named instance
+
+Use `ftlnav-outpost --instance edge init` for guided setup. The default state directory is `~/.local/state/ftlnav-outpost/edge`. `--data-dir` selects an existing directory explicitly. `instances --json` lists configured and legacy instances. Installation and management assume the same unprivileged Linux account.
+
+Optional defaults in `~/.config/ftlnav/setup.toml` and `~/.config/ftlnav/profiles/edge.toml` use this layout. CLI flags override both. Configuration can be relocated with XDG variables or `--profile`.
+
+```toml
+[outpost.init]
+name = "Edge"
+advertise_host = "edge.example.test"
+protocols = ["hysteria2", "reality"]
+hysteria_bind = "127.0.0.1:28443"
+xray_bind = "127.0.0.1:28443"
+reality_target = "edge-tls.example.test:443"
+reality_server_name = "edge-tls.example.test"
+```
+
+When executable paths are omitted with `--protocols`, Outpost downloads the selected Linux release, verifies its fixed checksum and caches the executable. `core list` checks the cache, `core install reality --archive FILE` imports the original verified upstream archive, `core use reality` switches the selected instance to the managed version, and `core rollback reality` restores its previous executable. The Hysteria2 selector is `hysteria2`.
+
+To use existing TLS material, supply `--tls-cert` and `--tls-key`, or import it into the instance first.
+
+```sh
+ftlnav-outpost --instance edge cert import --host edge.example.test \
+  --certificate /path/to/fullchain.pem --key /path/to/privkey.pem
+ftlnav-outpost --instance edge init --yes --install-service
+```
+
+For managed DNS-01, configure the following settings in the instance profile. Use the CA staging environment with its trust bundle for the first rehearsal. Each referenced credential file must grant owner-only access. Change the example paths and domain for the instance.
+
+```toml
+[outpost.cert]
+method = "dns"
+provider = "cloudflare"
+domain = "edge.example.test"
+email = "operator@example.test"
+accept_terms = true
+
+[outpost.cert.secret_files]
+CLOUDFLARE_DNS_API_TOKEN = "/home/operator/.config/ftlnav/secrets/edge-dns"
+```
+
+Use `cert issue --staging --trust-ca /path/to/staging-ca.pem` on a staging instance first and `cert schedule` after installing the managed user service for a production certificate. HTTP-01 accepts `--http-address` when the public challenge can already reach the chosen listener. Other supported Lego DNS providers accept their documented credential file bindings.
 
 ## Prepare endpoint credentials
 
@@ -97,7 +140,24 @@ systemctl --user enable --now ftlnav-outpost@home.service
 systemctl --user status ftlnav-outpost@home.service
 ```
 
-## Roll back or uninstall
+## Manage or recover a named instance
+
+```sh
+ftlnav-outpost --instance edge service install --enable --start
+ftlnav-outpost --instance edge service status --json
+ftlnav-outpost --instance edge service restart
+ftlnav-outpost --instance edge backup create --output "$HOME/edge-settings.json"
+ftlnav-outpost --instance rebuilt backup restore --input "$HOME/edge-settings.json"
+ftlnav-outpost --instance edge update --archive "$candidate_archive" --sha256 "$trusted_sha"
+ftlnav-outpost --instance edge update --rollback
+ftlnav-outpost --instance edge uninstall --yes
+```
+
+The backup contains private configuration and must be protected. Restore uses a fresh directory, creates new instance and endpoint identities, and requires new federation grants. Keep external certificate files and required cores accessible. Use distinct listeners when restoring alongside a running instance. The managed unit uses the resolved state path. System-wide user-manager linger is controlled by the host administrator.
+
+`endpoint edit ENDPOINT_ID --bind ADDR --advertise-host NAME --advertise-port PORT` validates an updated listener and keeps its endpoint identity. Use `status --json` for per-core health, PID and resource readings.
+
+## Manual rollback or uninstall
 
 Stop the selected service or exit its foreground process before replacing the binary. Verify the previous archive and its checksum, then install its executable and service template using the steps above. Preserve the live state directory and check compatibility with the previous binary before starting it. If compatibility or authorization freshness is uncertain, bring up a fresh isolated instance, establish a new pair, and verify its grants. Restoring older authorization storage can reintroduce previously revoked credentials.
 

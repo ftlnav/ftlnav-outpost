@@ -10,6 +10,10 @@ Outpost 是 Rust 服务，管理自身代理入口、Hub 本地授权和客户�
 - [Linux x86_64 安装与运维](docs/install.md)
 - [联邦 v1 公共契约](https://github.com/ftlnav/ftlnav-spec/blob/main/docs/federation-v1.md)
 
+## 快速开始
+
+校验并安装 Linux x86_64 候选归档，然后运行 `ftlnav-outpost init`。按需选择 Hysteria2、VLESS+REALITY 或同时启用。每个命名实例独立管理核心、证书和用户服务。与 Hub 配对并授予入口后即可为设备提供代理访问。
+
 ## 许可证
 
 [Apache-2.0](LICENSE)。
