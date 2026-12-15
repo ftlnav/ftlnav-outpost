@@ -235,7 +235,10 @@ impl Slot {
 
     async fn stop(&mut self) -> Result<()> {
         let reset = match &mut self.live {
-            Live::Reality(users) => Ok(users.clear()),
+            Live::Reality(users) => {
+                users.clear();
+                Ok(())
+            }
             Live::Hysteria(auth) => auth.update(&[]),
         };
         if let Some(child) = &mut self.child {

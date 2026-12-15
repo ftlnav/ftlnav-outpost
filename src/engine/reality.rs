@@ -131,7 +131,7 @@ pub async fn update(
     let additions = desired
         .iter()
         .filter(|(id, uuid)| installed.get(id) != Some(*uuid))
-        .map(|(id, uuid)| json!({"email": id.to_string(), "id": uuid}))
+        .map(|(id, uuid)| json!({"email": id.to_string(), "id": uuid, "flow": "xtls-rprx-vision"}))
         .collect::<Vec<_>>();
     for batch in additions.chunks(100) {
         let payload = json!({"inbounds":[{
