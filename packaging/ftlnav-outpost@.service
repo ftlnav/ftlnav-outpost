@@ -1,0 +1,16 @@
+[Unit]
+Description=FTL Nav Outpost instance %i
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/ftlnav-outpost --data-dir %h/.local/share/ftlnav-outpost/%i serve
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+KillMode=control-group
+TimeoutStopSec=20s
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=default.target

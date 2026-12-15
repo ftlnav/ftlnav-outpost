@@ -2,14 +2,13 @@
 
 [English](README.md)
 
-计划采用 Go 与成熟代理内核，初步考虑适配 Xray 和 Hysteria2。Outpost 可独立启动，并可与一个或多个 Hub 配对。它管理自身的代理入口、配置、凭据和资源。
-
-本仓库处于初始化与架构设计阶段。实现和发布工作待开展。
+Outpost 是 Rust 服务，管理自身代理入口、Hub 本地授权和客户端凭据。UDP 使用 Hysteria2，TCP 使用 Xray VLESS + REALITY。Outpost 可独立启动，授权生效后才允许客户端接入。
 
 ## 设计入口
 
 - [产品设计概述](docs/design.md)
-- [公开架构草案](https://github.com/ftlnav/ftlnav-spec/blob/main/docs/architecture.zh-CN.md)
+- [Linux x86_64 安装与运维](docs/install.md)
+- [联邦 v1 公共契约](https://github.com/ftlnav/ftlnav-spec/blob/main/docs/federation-v1.md)
 
 ## 许可证
 
