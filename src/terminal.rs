@@ -6,7 +6,10 @@ use std::{
     str::FromStr,
 };
 
-use crate::config::{DEFAULT_BIND, InitArgs};
+use crate::{
+    config::{DEFAULT_BIND, InitArgs},
+    operations::Protocol,
+};
 
 use anyhow::Result;
 use terminal_ui_cliclack::{Choice, ColorLevel, Locale, PromptOutcome, PromptSession, PromptTheme};
@@ -79,6 +82,7 @@ pub(crate) enum MenuAction {
     Status,
     Endpoint,
     Hub,
+    Service,
     Doctor,
     Quit,
 }
@@ -108,6 +112,11 @@ pub(crate) fn main_menu() -> Result<Option<MenuAction>> {
             "",
         ),
         Choice::new(
+            MenuAction::Service,
+            translate(locale, "Background service", "后台服务"),
+            "",
+        ),
+        Choice::new(
             MenuAction::Doctor,
             translate(locale, "Diagnostics", "运行诊断"),
             "",
@@ -120,10 +129,127 @@ pub(crate) fn main_menu() -> Result<Option<MenuAction>> {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Engine {
-    Hysteria2,
-    Xray,
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum HubTask {
+    List,
+    Join,
+    Grant,
+    Revoke,
+}
+
+pub(crate) fn hub_task() -> Result<Option<HubTask>> {
+    let locale = locale();
+    let mut prompt = session(locale)?;
+    let choices = [
+        Choice::new(
+            HubTask::List,
+            translate(locale, "List relationships", "查看关系"),
+            "",
+        ),
+        Choice::new(
+            HubTask::Join,
+            translate(locale, "Join using an invitation file", "使用邀请文件配对"),
+            "",
+        ),
+        Choice::new(
+            HubTask::Grant,
+            translate(locale, "Choose allowed endpoints", "选择授权入口"),
+            "",
+        ),
+        Choice::new(
+            HubTask::Revoke,
+            translate(locale, "Revoke a relationship", "撤销关系"),
+            "",
+        ),
+    ];
+    submitted(prompt.select("Hub", &choices, &HubTask::List))
+}
+
+pub(crate) fn service_action() -> Result<Option<ftlnav_ops::command::ServiceAction>> {
+    use ftlnav_ops::command::ServiceAction;
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Task {
+        Status,
+        Install,
+        Start,
+        Restart,
+        Stop,
+    }
+    let locale = locale();
+    let choices = [
+        Choice::new(Task::Status, translate(locale, "Status", "查看状态"), ""),
+        Choice::new(
+            Task::Install,
+            translate(locale, "Install, enable and start", "安装、启用并启动"),
+            "",
+        ),
+        Choice::new(Task::Start, translate(locale, "Start", "启动"), ""),
+        Choice::new(Task::Restart, translate(locale, "Restart", "重启"), ""),
+        Choice::new(Task::Stop, translate(locale, "Stop", "停止"), ""),
+    ];
+    let task = submitted(session(locale)?.select("systemd", &choices, &Task::Status))?;
+    Ok(task.map(|task| match task {
+        Task::Status => ServiceAction::Status,
+        Task::Install => ServiceAction::Install {
+            enable: true,
+            start: true,
+        },
+        Task::Start => ServiceAction::Start,
+        Task::Restart => ServiceAction::Restart,
+        Task::Stop => ServiceAction::Stop,
+    }))
+}
+
+pub(crate) fn input(label: &str, initial: &str, required: bool) -> Result<Option<String>> {
+    submitted(session(locale())?.input(label, initial, required))
+}
+
+pub(crate) fn summary(value: &serde_json::Value) {
+    if let Some(rows) = value.as_array() {
+        if rows.is_empty() {
+            println!("{}", translate(locale(), "No entries.", "暂无条目。"));
+        }
+        for row in rows {
+            println!(
+                "{}  {}  {}",
+                row.get("label")
+                    .or_else(|| row.get("origin"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+                row.get("status")
+                    .or_else(|| row.get("health"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+                row.get("local_id")
+                    .or_else(|| row.get("endpoint_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+            );
+            if let Some(code) = row
+                .get("comparison_code")
+                .and_then(serde_json::Value::as_str)
+            {
+                println!(
+                    "{}  {code}",
+                    translate(locale(), "Comparison code", "配对比对码")
+                );
+            }
+        }
+    } else if let Some(row) = value.as_object() {
+        for (key, item) in row {
+            if let Some(text) = item.as_str() {
+                println!("{key}  {text}");
+            } else if item.is_number() || item.is_boolean() {
+                println!("{key}  {item}");
+            }
+        }
+        if let Some(endpoints) = row.get("endpoints") {
+            summary(endpoints);
+        }
+        if let Some(configuration) = row.get("configuration") {
+            summary(configuration);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -181,95 +307,129 @@ impl Wizard {
         }
     }
 
-    fn protocol_selection(&mut self) -> Result<Vec<Engine>> {
+    fn protocol_selection(&mut self) -> Result<Vec<Protocol>> {
         let choices = [
-            Choice::new(Engine::Hysteria2, "Hysteria2", "UDP"),
-            Choice::new(Engine::Xray, "VLESS + REALITY", "TCP"),
+            Choice::new(Protocol::Hysteria2, "Hysteria2", "UDP"),
+            Choice::new(Protocol::Reality, "VLESS + REALITY", "TCP"),
         ];
         let label = translate(self.locale, "Proxy protocols", "代理协议");
         Ok(submitted(
             self.prompt
-                .multiselect(label, &choices, &[Engine::Hysteria2], true),
+                .multiselect(label, &choices, &[Protocol::Hysteria2], true),
         )?
         .ok_or(Cancelled)?)
     }
 
-    fn replies(&mut self) -> Result<InitArgs> {
-        let name = self.text("Outpost name", "Outpost 名称", "", true)?;
-        let advertise_host = self.text(
-            "Client-facing host name or IP address",
-            "客户端连接域名或 IP",
-            "",
-            true,
-        )?;
-        let engines = self.protocol_selection()?;
+    fn replies(&mut self, mut input: InitArgs) -> Result<InitArgs> {
+        if input.name.is_none() {
+            input.name = Some(self.text("Outpost name", "Outpost 名称", "", true)?);
+        }
+        if input.advertise_host.is_none() {
+            input.advertise_host =
+                Some(self.text("Client hostname or IP", "客户端连接域名或 IP", "", true)?);
+        }
+        let mut inferred = Vec::new();
+        if input.hysteria.is_some() {
+            inferred.push(Protocol::Hysteria2);
+        }
+        if input.xray.is_some() {
+            inferred.push(Protocol::Reality);
+        }
+        let protocols = match input.protocols.take() {
+            Some(values) => values,
+            None if !inferred.is_empty() => inferred,
+            None => self.protocol_selection()?,
+        };
         let custom_ports = submitted(self.prompt.confirm(
             translate(
                 self.locale,
-                "Customize bind and public ports?",
-                "自定义监听地址及公网端口？",
+                "Set missing bind or public ports?",
+                "设置尚未填写的监听或公网端口？",
             ),
             false,
         ))?
         .ok_or(Cancelled)?;
-        let mut input = InitArgs {
-            name: Some(name),
-            advertise_host: Some(advertise_host.clone()),
-            ..InitArgs::default()
-        };
-        if engines.contains(&Engine::Hysteria2) {
-            input.hysteria =
-                Some(self.file("Hysteria2 executable", "Hysteria2 可执行文件", "hysteria")?);
-            input.tls_cert = Some(self.file("TLS certificate file", "TLS 证书文件", "")?);
-            input.tls_key = Some(self.file("TLS key file", "TLS 私钥文件", "")?);
-            input.tls_server_name =
-                Some(self.text("TLS server name", "TLS 服务端名称", &advertise_host, true)?);
-            input.tls_ca = self.optional_file("TLS CA file (optional)", "TLS CA 文件（选填）")?;
-            if custom_ports {
-                let bind: std::net::SocketAddr =
-                    self.parse("Hysteria2 UDP bind", "Hysteria2 UDP 监听", DEFAULT_BIND)?;
-                input.hysteria_bind = Some(bind);
+        if protocols.contains(&Protocol::Hysteria2) {
+            if input.hysteria.is_none() {
+                input.hysteria = self.optional_file(
+                    "Hysteria2 binary (blank downloads the verified release)",
+                    "Hysteria2 路径（留空下载已校验版本）",
+                )?;
+            }
+            if input.tls_cert.is_none() {
+                input.tls_cert = self.optional_file(
+                    "External fullchain (blank uses managed TLS)",
+                    "外部 TLS 完整证书链（留空使用受管证书）",
+                )?;
+            }
+            if input.tls_cert.is_some() && input.tls_key.is_none() {
+                input.tls_key = Some(self.file("TLS private key", "TLS 私钥路径", "")?);
+            }
+            if input.tls_cert.is_some() && input.tls_ca.is_none() {
+                input.tls_ca =
+                    self.optional_file("Optional private CA bundle", "私有 CA 证书链（选填）")?;
+            }
+            if custom_ports && input.hysteria_bind.is_none() {
+                input.hysteria_bind =
+                    Some(self.parse("Hysteria2 UDP bind", "Hysteria2 UDP 监听", DEFAULT_BIND)?);
+            }
+            if custom_ports && input.hysteria_port.is_none() {
+                let port = input.hysteria_bind.map_or(18443, |bind| bind.port());
                 input.hysteria_port = Some(self.parse(
                     "Hysteria2 public port",
                     "Hysteria2 公网端口",
-                    &bind.port().to_string(),
+                    &port.to_string(),
                 )?);
             }
         }
-        if engines.contains(&Engine::Xray) {
-            input.xray = Some(self.file("Xray executable", "Xray 可执行文件", "xray")?);
-            input.reality_target = Some(self.text(
-                "REALITY target host:port",
-                "REALITY 目标地址和端口 host:port",
-                "",
-                true,
-            )?);
-            input.reality_server_name =
-                Some(self.text("REALITY server name", "REALITY 服务端名称", "", true)?);
-            input.reality_ca =
-                self.optional_file("REALITY CA file (optional)", "REALITY CA 文件（选填）")?;
-            if custom_ports {
-                let bind: std::net::SocketAddr =
-                    self.parse("REALITY TCP bind", "REALITY TCP 监听", DEFAULT_BIND)?;
-                input.xray_bind = Some(bind);
+        if protocols.contains(&Protocol::Reality) {
+            if input.xray.is_none() {
+                input.xray = self.optional_file(
+                    "Xray binary (blank downloads the verified release)",
+                    "Xray 路径（留空下载已校验版本）",
+                )?;
+            }
+            if input.reality_target.is_none() {
+                input.reality_target = Some(self.text(
+                    "Authorized REALITY TLS target host:port",
+                    "已授权 REALITY TLS 目标地址和端口",
+                    "",
+                    true,
+                )?);
+            }
+            if input.reality_server_name.is_none() {
+                input.reality_server_name =
+                    Some(self.text("REALITY server name", "REALITY 服务端名称", "", true)?);
+            }
+            if input.reality_ca.is_none() {
+                input.reality_ca =
+                    self.optional_file("Optional REALITY CA bundle", "REALITY 私有 CA（选填）")?;
+            }
+            if custom_ports && input.xray_bind.is_none() {
+                input.xray_bind =
+                    Some(self.parse("REALITY TCP bind", "REALITY TCP 监听", DEFAULT_BIND)?);
+            }
+            if custom_ports && input.xray_port.is_none() {
+                let port = input.xray_bind.map_or(18443, |bind| bind.port());
                 input.xray_port = Some(self.parse(
                     "REALITY public port",
                     "REALITY 公网端口",
-                    &bind.port().to_string(),
+                    &port.to_string(),
                 )?);
             }
         }
+        input.protocols = Some(protocols);
         Ok(input)
     }
 }
 
-pub(crate) fn wizard() -> Result<Option<InitArgs>> {
+pub(crate) fn wizard(input: InitArgs) -> Result<Option<InitArgs>> {
     let locale = locale();
     let mut wizard = Wizard {
         prompt: session(locale)?,
         locale,
     };
-    match wizard.replies() {
+    match wizard.replies(input) {
         Ok(input) => Ok(Some(input)),
         Err(error) if error.is::<Cancelled>() => Ok(None),
         Err(error) => Err(error),

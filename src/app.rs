@@ -142,7 +142,8 @@ impl App {
                 Ok(
                     json!({ "instance_id": self.config.instance_id, "name": self.config.name,
                     "endpoint_count": self.config.endpoints.len(), "pair_count": self.state.pairs.len(),
-                    "usable_authorizations": enabled, "endpoints": self.endpoints(), "service": "running" }),
+                    "usable_authorizations": enabled, "endpoints": self.endpoints(),
+                    "core_processes": self.engines.metrics(), "service": "running" }),
                 )
             }
             Command::Endpoints => Ok(json!(self.endpoints())),

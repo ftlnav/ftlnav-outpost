@@ -3,7 +3,7 @@ Description=FTL Nav Outpost instance %i
 
 [Service]
 Type=exec
-ExecStart=%h/.local/bin/ftlnav-outpost --data-dir %h/.local/share/ftlnav-outpost/%i serve
+ExecStart=%h/.local/bin/ftlnav-outpost --instance %i serve
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
