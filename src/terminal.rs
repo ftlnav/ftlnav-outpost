@@ -1,10 +1,5 @@
 //! Interactive presentation. Product commands validate and apply submitted intent.
-use std::{
-    env, fmt,
-    io::{self, IsTerminal},
-    path::PathBuf,
-    str::FromStr,
-};
+use std::{fmt, path::PathBuf, str::FromStr};
 
 use crate::{
     config::{DEFAULT_BIND, InitArgs},
@@ -12,69 +7,7 @@ use crate::{
 };
 
 use anyhow::Result;
-use terminal_ui_cliclack::{Choice, ColorLevel, Locale, PromptOutcome, PromptSession, PromptTheme};
-
-pub(crate) fn interactive() -> bool {
-    let term = env::var("TERM").ok();
-    io::stdout().is_terminal()
-        && terminal_ui_cliclack::interactive_capable(
-            io::stdin().is_terminal(),
-            io::stderr().is_terminal(),
-            term.as_deref(),
-        )
-}
-
-fn locale() -> Locale {
-    for key in ["FTLNAV_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(value) = env::var(key) {
-            let language = value.split(['.', '@']).next().unwrap_or("");
-            if let Some(locale) = Locale::parse(language) {
-                return locale;
-            }
-        }
-    }
-    Locale::EnUs
-}
-
-fn session(locale: Locale) -> Result<PromptSession> {
-    let color_level = if env::var_os("NO_COLOR").is_some() {
-        ColorLevel::None
-    } else {
-        ColorLevel::Ansi16
-    };
-    Ok(PromptSession::new(PromptTheme {
-        locale,
-        color_level,
-    })?)
-}
-
-fn translate(locale: Locale, english: &'static str, chinese: &'static str) -> &'static str {
-    match locale {
-        Locale::EnUs => english,
-        Locale::ZhCn => chinese,
-    }
-}
-
-fn submitted<T>(outcome: PromptOutcome<T>) -> Result<Option<T>> {
-    match outcome {
-        PromptOutcome::Submitted(value) => Ok(Some(value)),
-        PromptOutcome::Cancelled => Ok(None),
-        PromptOutcome::Error(error) => Err(error.into()),
-    }
-}
-
-pub(crate) fn confirm(message: &str) -> Result<Option<bool>> {
-    let mut session = session(locale())?;
-    submitted(session.confirm(message, false))
-}
-
-pub(crate) fn read_secret(prompt: &str) -> Result<Option<String>> {
-    anyhow::ensure!(interactive(), "hidden input requires a terminal");
-    // The caller has returned from its PromptSession before entering here.
-    // Use the same backend as the adapter without displaying the input.
-    let label = terminal_ui_cliclack::visible_text(prompt, 72);
-    submitted(cliclack::password(label).mask(' ').interact().into())
-}
+use terminal_ui_cliclack::{Choice, Locale, PromptSession};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MenuAction {
@@ -200,81 +133,18 @@ pub(crate) fn service_action() -> Result<Option<ftlnav_ops::command::ServiceActi
     }))
 }
 
-pub(crate) fn input(label: &str, initial: &str, required: bool) -> Result<Option<String>> {
-    submitted(session(locale())?.input(label, initial, required))
-}
-
-fn choose(
-    title: &str,
-    tasks: &[(&'static str, &'static str, &'static str)],
-) -> Result<Option<&'static str>> {
-    let Some(first) = tasks.first() else {
-        return Ok(None);
-    };
-    let locale = locale();
-    let choices = tasks
-        .iter()
-        .map(|(id, en, zh)| Choice::new(*id, translate(locale, en, zh), ""))
-        .collect::<Vec<_>>();
-    submitted(session(locale)?.select(title, &choices, &first.0))
-}
+use ftlnav_ops::terminal::choose;
+use ftlnav_ops::terminal::{Field, locale, preview_field, read, session, submitted, translate};
+pub(crate) use ftlnav_ops::terminal::{
+    confirm, input, interactive, secret as read_secret, summary,
+};
 
 pub(crate) const SETUP: ftlnav_ops::setup::Prompts = ftlnav_ops::setup::Prompts {
     choose,
     input,
-    secret: read_secret,
+    secret: ftlnav_ops::terminal::secret,
     confirm,
 };
-
-pub(crate) fn summary(value: &serde_json::Value) {
-    if let Some(rows) = value.as_array() {
-        if rows.is_empty() {
-            println!("{}", translate(locale(), "No entries.", "暂无条目。"));
-        }
-        for row in rows {
-            println!(
-                "{}  {}  {}",
-                row.get("label")
-                    .or_else(|| row.get("origin"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(""),
-                row.get("status")
-                    .or_else(|| row.get("health"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(""),
-                row.get("local_id")
-                    .or_else(|| row.get("endpoint_id"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-            );
-            if let Some(code) = row
-                .get("comparison_code")
-                .and_then(serde_json::Value::as_str)
-            {
-                println!(
-                    "{}  {code}",
-                    translate(locale(), "Comparison code", "配对比对码")
-                );
-            }
-        }
-    } else if let Some(row) = value.as_object() {
-        for (key, item) in row {
-            if let Some(text) = item.as_str() {
-                println!("{key}  {text}");
-            } else if item.is_number() || item.is_boolean() {
-                println!("{key}  {item}");
-            }
-        }
-        if let Some(endpoints) = row.get("endpoints") {
-            summary(endpoints);
-        }
-        for field in ["configuration", "managed_service", "service", "renewal"] {
-            if let Some(value) = row.get(field).filter(|item| item.is_object()) {
-                summary(value);
-            }
-        }
-    }
-}
 
 #[derive(Debug)]
 struct Cancelled;
@@ -287,67 +157,71 @@ impl fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
-struct Wizard {
+struct Wizard<'a> {
     prompt: PromptSession,
     locale: Locale,
+    sources: &'a serde_json::Value,
 }
 
-impl Wizard {
-    fn text(
+impl Wizard<'_> {
+    fn field(
         &mut self,
+        key: &str,
         en: &'static str,
         zh: &'static str,
-        default: &str,
+        default: Option<&str>,
+        field: Field,
         required: bool,
     ) -> Result<String> {
-        let label = translate(self.locale, en, zh);
-        Ok(submitted(self.prompt.input(label, default, required))?.ok_or(Cancelled)?)
-    }
-
-    fn optional_file(&mut self, en: &'static str, zh: &'static str) -> Result<Option<PathBuf>> {
-        let text = self.text(en, zh, "", false)?;
-        Ok((!text.is_empty()).then(|| PathBuf::from(text)))
+        let label = preview_field(self.sources, key, translate(self.locale, en, zh));
+        Ok(read(&mut self.prompt, &label, default, required, field)?.ok_or(Cancelled)?)
     }
 
     fn parse<T: FromStr>(
         &mut self,
+        key: &str,
         en: &'static str,
         zh: &'static str,
         default: &str,
+        field: Field,
     ) -> Result<T> {
-        loop {
-            let answer = self.text(en, zh, default, true)?;
-            if let Ok(value) = answer.parse() {
-                return Ok(value);
-            }
-            eprintln!(
-                "{}",
-                translate(self.locale, "Enter a valid value.", "请输入有效值。")
-            );
-        }
+        let answer = self.field(key, en, zh, Some(default), field, true)?;
+        answer.parse().map_err(|_| anyhow::anyhow!("invalid {en}"))
     }
 
-    fn protocol_selection(&mut self) -> Result<Vec<Protocol>> {
+    fn protocol_selection(&mut self, current: &[Protocol]) -> Result<Vec<Protocol>> {
         let choices = [
             Choice::new(Protocol::Hysteria2, "Hysteria2", "UDP"),
             Choice::new(Protocol::Reality, "VLESS + REALITY", "TCP"),
         ];
-        let label = translate(self.locale, "Proxy protocols", "代理协议");
-        Ok(submitted(
-            self.prompt
-                .multiselect(label, &choices, &[Protocol::Hysteria2], true),
-        )?
-        .ok_or(Cancelled)?)
+        let label = preview_field(
+            self.sources,
+            "protocols",
+            translate(self.locale, "Proxy protocols", "代理协议"),
+        );
+        Ok(
+            submitted(self.prompt.multiselect(&label, &choices, current, true))?
+                .ok_or(Cancelled)?,
+        )
     }
 
     fn replies(&mut self, mut input: InitArgs) -> Result<InitArgs> {
-        if input.name.is_none() {
-            input.name = Some(self.text("Outpost name", "Outpost 名称", "", true)?);
-        }
-        if input.advertise_host.is_none() {
-            input.advertise_host =
-                Some(self.text("Client hostname or IP", "客户端连接域名或 IP", "", true)?);
-        }
+        input.name = Some(self.field(
+            "name",
+            "Outpost name",
+            "Outpost 名称",
+            input.name.as_deref(),
+            Field::Name,
+            true,
+        )?);
+        input.advertise_host = Some(self.field(
+            "advertise_host",
+            "Client hostname or IP",
+            "客户端连接域名或 IP",
+            input.advertise_host.as_deref(),
+            Field::Host,
+            true,
+        )?);
         let mut inferred = Vec::new();
         if input.hysteria.is_some() {
             inferred.push(Protocol::Hysteria2);
@@ -355,47 +229,59 @@ impl Wizard {
         if input.xray.is_some() {
             inferred.push(Protocol::Reality);
         }
-        let protocols = match input.protocols.take() {
-            Some(values) => values,
-            None if !inferred.is_empty() => inferred,
-            None => self.protocol_selection()?,
-        };
+        if inferred.is_empty() {
+            inferred.push(Protocol::Hysteria2);
+        }
+        let protocols = self.protocol_selection(input.protocols.as_deref().unwrap_or(&inferred))?;
         let custom_ports = submitted(self.prompt.confirm(
             translate(
                 self.locale,
-                "Set missing bind or public ports?",
-                "设置尚未填写的监听或公网端口？",
+                "Review or change listen and public ports?",
+                "查看或修改监听与公网端口？",
             ),
-            false,
+            input.hysteria_bind.is_some()
+                || input.xray_bind.is_some()
+                || input.hysteria_port.is_some()
+                || input.xray_port.is_some(),
         ))?
         .ok_or(Cancelled)?;
-        if protocols.contains(&Protocol::Hysteria2) {
-            if custom_ports && input.hysteria_bind.is_none() {
-                input.hysteria_bind =
-                    Some(self.parse("Hysteria2 UDP bind", "Hysteria2 UDP 监听", DEFAULT_BIND)?);
-            }
-            if custom_ports && input.hysteria_port.is_none() {
-                let port = input.hysteria_bind.map_or(18443, |bind| bind.port());
-                input.hysteria_port = Some(self.parse(
-                    "Hysteria2 public port",
-                    "Hysteria2 公网端口",
-                    &port.to_string(),
-                )?);
-            }
+        if protocols.contains(&Protocol::Hysteria2) && custom_ports {
+            let bind = input.hysteria_bind.map(|bind| bind.to_string());
+            input.hysteria_bind = Some(self.parse(
+                "hysteria_bind",
+                "Hysteria2 UDP bind",
+                "Hysteria2 UDP 监听",
+                bind.as_deref().unwrap_or(DEFAULT_BIND),
+                Field::Bind,
+            )?);
+            let port = input
+                .hysteria_port
+                .unwrap_or_else(|| input.hysteria_bind.map_or(18443, |bind| bind.port()));
+            input.hysteria_port = Some(self.parse(
+                "hysteria_port",
+                "Hysteria2 public port",
+                "Hysteria2 公网端口",
+                &port.to_string(),
+                Field::Port,
+            )?);
         }
         if protocols.contains(&Protocol::Reality) {
-            if input.reality_target.is_none() {
-                input.reality_target = Some(self.text(
-                    "Authorized REALITY TLS target host:port",
-                    "已授权 REALITY TLS 目标地址和端口",
-                    "",
-                    true,
-                )?);
-            }
-            if input.reality_server_name.is_none() {
-                input.reality_server_name =
-                    Some(self.text("REALITY server name", "REALITY 服务端名称", "", true)?);
-            }
+            input.reality_target = Some(self.field(
+                "reality_target",
+                "Authorized REALITY TLS target host:port",
+                "已授权 REALITY TLS 目标地址和端口",
+                input.reality_target.as_deref(),
+                Field::Target,
+                true,
+            )?);
+            input.reality_server_name = Some(self.field(
+                "reality_server_name",
+                "REALITY server name",
+                "REALITY 服务端名称",
+                input.reality_server_name.as_deref(),
+                Field::Host,
+                true,
+            )?);
             let authorized = submitted(self.prompt.confirm(
                 translate(
                     self.locale,
@@ -407,20 +293,33 @@ impl Wizard {
             if authorized != Some(true) {
                 return Err(Cancelled.into());
             }
-            if input.reality_ca.is_none() {
-                input.reality_ca =
-                    self.optional_file("Optional REALITY CA bundle", "REALITY 私有 CA（选填）")?;
-            }
-            if custom_ports && input.xray_bind.is_none() {
-                input.xray_bind =
-                    Some(self.parse("REALITY TCP bind", "REALITY TCP 监听", DEFAULT_BIND)?);
-            }
-            if custom_ports && input.xray_port.is_none() {
-                let port = input.xray_bind.map_or(18443, |bind| bind.port());
+            let ca = self.field(
+                "reality_ca",
+                "Optional REALITY CA bundle",
+                "REALITY 私有 CA（选填）",
+                input.reality_ca.as_deref().and_then(|path| path.to_str()),
+                Field::File,
+                false,
+            )?;
+            input.reality_ca = (!ca.is_empty()).then(|| PathBuf::from(ca));
+            if custom_ports {
+                let bind = input.xray_bind.map(|bind| bind.to_string());
+                input.xray_bind = Some(self.parse(
+                    "xray_bind",
+                    "REALITY TCP bind",
+                    "REALITY TCP 监听",
+                    bind.as_deref().unwrap_or(DEFAULT_BIND),
+                    Field::Bind,
+                )?);
+                let port = input
+                    .xray_port
+                    .unwrap_or_else(|| input.xray_bind.map_or(18443, |bind| bind.port()));
                 input.xray_port = Some(self.parse(
+                    "xray_port",
                     "REALITY public port",
                     "REALITY 公网端口",
                     &port.to_string(),
+                    Field::Port,
                 )?);
             }
         }
@@ -429,11 +328,12 @@ impl Wizard {
     }
 }
 
-pub(crate) fn wizard(input: InitArgs) -> Result<Option<InitArgs>> {
+pub(crate) fn wizard(input: InitArgs, sources: &serde_json::Value) -> Result<Option<InitArgs>> {
     let locale = locale();
     let mut wizard = Wizard {
         prompt: session(locale)?,
         locale,
+        sources,
     };
     match wizard.replies(input) {
         Ok(input) => Ok(Some(input)),

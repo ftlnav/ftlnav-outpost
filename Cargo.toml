@@ -1,6 +1,6 @@
 [package]
 name = "ftlnav-outpost"
-version = "0.1.0-rc.4"
+version = "0.1.0-rc.5"
 edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0"
@@ -10,9 +10,8 @@ anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
-cliclack = "=0.5.6"
 fs2 = "0.4"
-ftlnav-ops = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "e6a2099d87c4b8e3c500a7e798d54a78ecbec367" }
+ftlnav-ops = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "4f5276cda3ad863e9616e8c346d308a35ab5d244" }
 ftlnav-spec = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "629accd35ab25931418da210043e5d99752ac502" }
 getrandom = "0.3"
 hex = "0.4"
@@ -23,7 +22,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
-terminal-ui-cliclack = { git = "https://github.com/JerrySkywalker/terminal-ui-contract", rev = "56b163a2e78275e654de5c628bc7ab2a07f2cd17" }
+terminal-ui-cliclack = { git = "https://github.com/JerrySkywalker/terminal-ui-contract", rev = "21be152a0522746781691339fba2b14ac2f42d4c" }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
