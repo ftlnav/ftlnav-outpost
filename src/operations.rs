@@ -146,6 +146,10 @@ pub async fn prepare(
 pub async fn preflight(input: &InitArgs) -> Result<()> {
     use crate::config::{ports, validate_target};
 
+    let progress = ftlnav_ops::progress::Progress::stage(
+        "Checking listeners and TLS targets",
+        "检查监听地址与 TLS 目标",
+    );
     crate::config::validate_init(input)?;
     let enabled = |protocol| {
         input
@@ -186,6 +190,7 @@ pub async fn preflight(input: &InitArgs) -> Result<()> {
         engine::check_reality_target(&target, server_name, input.reality_ca.as_deref()).await?;
         drop(listener);
     }
+    progress.finish();
     Ok(())
 }
 

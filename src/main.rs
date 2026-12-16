@@ -51,6 +51,14 @@ mod cli {
         profile: Option<PathBuf>,
         #[arg(long, global = true)]
         json: bool,
+        #[arg(
+            long,
+            global = true,
+            help = "Select en-US or zh-CN for this invocation"
+        )]
+        lang: Option<String>,
+        #[arg(long, global = true, help = "Disable terminal animation")]
+        no_animation: bool,
         #[command(subcommand)]
         action: Option<Action>,
     }
@@ -84,6 +92,13 @@ mod cli {
         Serve,
         /// Discover installed named and legacy instances.
         Instances,
+        /// Inspect profile values and sources without applying them.
+        Config {
+            #[command(subcommand)]
+            action: ConfigAction,
+        },
+        /// View or set the terminal language.
+        Language { lang: Option<String> },
         /// Manage and verify upstream core versions.
         Core {
             #[command(subcommand)]
@@ -110,6 +125,15 @@ mod cli {
         Uninstall {
             #[arg(long)]
             yes: bool,
+        },
+    }
+
+    #[derive(Subcommand)]
+    enum ConfigAction {
+        /// Inspect profile values and sources without applying them.
+        Inspect {
+            #[command(flatten)]
+            inputs: Box<config::InitArgs>,
         },
     }
 
@@ -155,10 +179,39 @@ mod cli {
     }
 
     pub async fn run() -> Result<()> {
-        let options = Options::parse();
+        use ftlnav_ops::terminal as ui;
+        let options: Options = ui::parse_cli();
         let structured = options.json;
         let interactive = !structured && terminal::interactive();
-        let result = execute(options).await;
+        let ask = interactive
+            && !matches!(
+                &options.action,
+                Some(
+                    Action::Config { .. }
+                        | Action::Language { .. }
+                        | Action::Init { yes: true, .. }
+                        | Action::Serve
+                )
+            );
+        let cancellable = interactive && !matches!(&options.action, Some(Action::Serve));
+        ftlnav_ops::progress::configure(structured, interactive, options.no_animation);
+        let result = async {
+            if !ui::initialize(options.lang.as_deref(), ask)? {
+                return Ok(None);
+            }
+            if interactive {
+                ui::intro(ui::text("FTL Nav Outpost"))?;
+            }
+            if cancellable {
+                tokio::select! {
+                    result = execute(options) => result,
+                    signal = tokio::signal::ctrl_c() => { signal?; Ok(None) }
+                }
+            } else {
+                execute(options).await
+            }
+        }
+        .await;
         if structured {
             match result {
                 Ok(Some(value)) => println!("{}", serde_json::to_string(&value)?),
@@ -168,14 +221,17 @@ mod cli {
                     std::process::exit(1);
                 }
             }
+        } else if interactive {
+            ui::human_result(result)?;
         } else if let Some(value) = result? {
-            if interactive {
-                terminal::summary(&value);
-            } else {
-                println!("{}", serde_json::to_string_pretty(&value)?);
-            }
+            println!("{}", serde_json::to_string_pretty(&value)?);
         }
         Ok(())
+    }
+
+    fn init_defaults() -> Value {
+        json!({"protocols":["hysteria2"],"hysteria_bind":config::DEFAULT_BIND,"hysteria_port":18443,
+            "xray_bind":config::DEFAULT_BIND,"xray_port":18443})
     }
 
     fn managed_tls_name(layout: &Layout) -> Result<Option<String>> {
@@ -220,6 +276,9 @@ mod cli {
             },
             None => Action::Status,
         };
+        if let Action::Language { lang } = &action {
+            return ftlnav_ops::terminal::change_language(lang.as_deref(), can_prompt);
+        }
         let instance = if matches!(&action, Action::Init { yes: false, .. })
             && can_prompt
             && options.instance.is_none()
@@ -235,6 +294,12 @@ mod cli {
         let layout = Layout::resolve(Product::Outpost, instance.as_deref(), options.data_dir)?;
         let root = &layout.state;
         let result = match action {
+            Action::Config {
+                action: ConfigAction::Inspect { inputs },
+            } => layout
+                .profiles(profile)?
+                .inspect(&inputs, &init_defaults())?,
+            Action::Language { .. } => unreachable!("handled before resolving the instance"),
             Action::Init {
                 inputs,
                 yes,
@@ -259,9 +324,14 @@ mod cli {
                     "noninteractive initialization requires --yes"
                 );
                 let defaults = layout.profiles(profile)?;
+                let sources = if can_prompt && !yes {
+                    Some(defaults.inspect(&inputs, &init_defaults())?)
+                } else {
+                    None
+                };
                 let mut inputs = defaults.init(*inputs)?;
-                if can_prompt && !yes {
-                    let Some(answers) = terminal::wizard(inputs)? else {
+                if let Some(sources) = sources.as_ref() {
+                    let Some(answers) = terminal::wizard(inputs, sources)? else {
                         return Ok(None);
                     };
                     inputs = answers;
@@ -291,10 +361,6 @@ mod cli {
                         .managed_paths()
                         .certificate
                         .is_file()
-                    && defaults
-                        .section::<ftlnav_ops::certificate::Options>("cert")?
-                        .method
-                        .is_none()
                 {
                     let host = inputs
                         .tls_server_name
@@ -302,7 +368,7 @@ mod cli {
                         .or(inputs.advertise_host.as_deref())
                         .context("Hysteria2 TLS hostname is required")?;
                     let Some(options) =
-                        ftlnav_ops::setup::ask(&layout, host, &terminal::SETUP).await?
+                        ftlnav_ops::setup::ask(&layout, profile, host, &terminal::SETUP).await?
                     else {
                         return Ok(None);
                     };
@@ -322,6 +388,9 @@ mod cli {
                     let reality_ports = reality
                         .then(|| config::ports(inputs.xray_bind, inputs.xray_port))
                         .transpose()?;
+                    if let Some(sources) = sources {
+                        terminal::summary(&defaults.review(sources, &inputs)?);
+                    }
                     terminal::summary(&json!({
                         "instance": layout.name, "state": root,
                         "public_host": inputs.advertise_host,
@@ -331,6 +400,7 @@ mod cli {
                         "reality_public_port": reality_ports.map(|ports| ports.1),
                         "reality_target": inputs.reality_target, "reality_sni": inputs.reality_server_name,
                         "certificate": guided_cert.as_ref().map(|plan| plan.method()),
+                        "certificate_credential": guided_cert.as_ref().and_then(|plan| plan.credential()),
                         "install_service": install_service,
                     }));
                     if terminal::confirm(
