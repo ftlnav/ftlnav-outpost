@@ -107,13 +107,19 @@ pub enum EngineConfig {
     },
 }
 
-pub fn build(input: InitArgs) -> Result<Config> {
-    let name = required(input.name, "--name")?;
+pub fn validate_init(input: &InitArgs) -> Result<()> {
+    let name = input.name.as_deref().context("missing --name")?;
     ensure!(
         name.chars().count() <= 48 && !name.chars().any(char::is_control),
         "instance name must be at most 48 characters without control characters"
     );
-    let advertise_host = host(&required(input.advertise_host, "--advertise-host")?)?;
+    ensure!(!name.trim().is_empty(), "instance name is required");
+    host(
+        input
+            .advertise_host
+            .as_deref()
+            .context("missing --advertise-host")?,
+    )?;
     let sync_secs = input.sync_secs.unwrap_or(DEFAULT_SYNC_SECS);
     let lease_max_secs = input.lease_max_secs.unwrap_or(DEFAULT_LEASE_SECS);
     ensure!(
@@ -124,6 +130,15 @@ pub fn build(input: InitArgs) -> Result<Config> {
         (sync_secs + 1..=DEFAULT_LEASE_SECS).contains(&lease_max_secs),
         "maximum lease must exceed the sync interval and cannot exceed 72 hours"
     );
+    Ok(())
+}
+
+pub fn build(input: InitArgs) -> Result<Config> {
+    validate_init(&input)?;
+    let name = required(input.name, "--name")?;
+    let advertise_host = host(&required(input.advertise_host, "--advertise-host")?)?;
+    let sync_secs = input.sync_secs.unwrap_or(DEFAULT_SYNC_SECS);
+    let lease_max_secs = input.lease_max_secs.unwrap_or(DEFAULT_LEASE_SECS);
 
     let mut endpoints = Vec::with_capacity(2);
     if let Some(binary) = input.hysteria {
@@ -265,7 +280,10 @@ fn core_executable(path: &Path, core_name: &str) -> Result<PathBuf> {
     Ok(executable)
 }
 
-fn ports(bind: Option<SocketAddr>, advertised: Option<u16>) -> Result<(SocketAddr, u16)> {
+pub(crate) fn ports(
+    bind: Option<SocketAddr>,
+    advertised: Option<u16>,
+) -> Result<(SocketAddr, u16)> {
     let bind = bind.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 18443)));
     let advertised = advertised.unwrap_or(bind.port());
     ensure!(
@@ -298,7 +316,7 @@ pub fn host(value: &str) -> Result<String> {
     Ok(value.to_ascii_lowercase())
 }
 
-fn validate_target(value: &str) -> Result<String> {
+pub(crate) fn validate_target(value: &str) -> Result<String> {
     if let Ok(socket) = value.parse::<SocketAddr>() {
         ensure!(socket.port() != 0, "REALITY target port must be nonzero");
         return Ok(socket.to_string());

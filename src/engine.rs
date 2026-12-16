@@ -4,6 +4,8 @@ mod process;
 mod reality;
 mod tls;
 
+pub use tls::check_reality_target;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};

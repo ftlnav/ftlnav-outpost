@@ -27,6 +27,16 @@ bash packaging/package.sh ../outpost-artifacts
 
 The archive name and BUILD-INFO record the checked-out source commit. Use the accompanying SHA-256 to verify the artifact's bytes. The archive normalizes file timestamps and ownership. Byte-for-byte rebuilds also depend on the host linker and native build inputs.
 
+## Guided setup
+
+From an interactive terminal, run ftlnav-outpost init after installing the verified archive. Choose a named instance, enter its local listener and public address, and review the plan before provisioning. Run init again with the same name for service and certificate operations.
+
+For Cloudflare DNS-01, enter a token with Zone Read and DNS Edit scoped to the corresponding zone. The wizard hides the input, verifies read access, and stores the token with private permissions. DNS Edit is exercised during the authorized challenge. Native cert rotate-credential updates a saved token. Revoke the previous token after its other consumers have moved.
+
+For RFC2136 use the DNSUPDATE_NAMESERVER, DNSUPDATE_TSIG_KEY and DNSUPDATE_TSIG_SECRET private file bindings. DNSUPDATE_TSIG_ALGORITHM defaults to hmac-sha256. DNSUPDATE_ZONES can name the authorized zones. The adapter inserts and removes only the challenge TXT value. Use a direct update name without a CNAME. HTTP-01 needs a domain pointed at this server and authorized public inbound TCP port 80. DNS-01 works when port 80 is unavailable. Import external PEM when another system manages certificates or when using a manual DNS challenge. Re-import after external renewal.
+
+Read the displayed CA subscriber agreement before confirming ACME. Staging certificates are stored separately from active certificates. Approving a named systemd user service also schedules managed renewal checks when the service starts. Unattended boot depends on the host's user manager and linger settings.
+
 ## Configure a named instance
 
 Use `ftlnav-outpost --instance edge init` for guided setup. The default state directory is `~/.local/state/ftlnav-outpost/edge`. `--data-dir` selects an existing directory explicitly. `instances --json` lists configured and legacy instances. Installation and management assume the same unprivileged Linux account.
@@ -54,7 +64,7 @@ ftlnav-outpost --instance edge cert import --host edge.example.test \
 ftlnav-outpost --instance edge init --yes --install-service
 ```
 
-For managed DNS-01, configure the following settings in the instance profile. Use the CA staging environment with its trust bundle for the first rehearsal. Each referenced credential file must grant owner-only access. Change the example paths and domain for the instance.
+For managed DNS-01, configure the following settings in the instance profile. Use the CA staging environment with its trust bundle for a rehearsal. Staging material stays separate from the active service. Each referenced credential file must grant owner-only access. Change the example paths and domain for the instance.
 
 ```toml
 [outpost.cert]
