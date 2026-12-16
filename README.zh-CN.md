@@ -7,7 +7,7 @@ Outpost 是 Rust 服务，管理自身代理入口、Hub 本地授权和客户�
 ## 设计入口
 
 - [产品设计概述](docs/design.md)
-- [Linux x86_64 安装与运维](docs/install.md)
+- [Linux x86_64 安装与运维](docs/install.zh-CN.md)
 - [联邦 v1 公共契约](https://github.com/ftlnav/ftlnav-spec/blob/main/docs/federation-v1.md)
 
 ## 快速开始

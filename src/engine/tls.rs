@@ -62,30 +62,40 @@ pub async fn validate_material(endpoint: &EndpointConfig, probe_reality: bool) -
             if !probe_reality {
                 return Ok(());
             }
-            let mut probe = openssl();
-            probe.args([
-                "s_client",
-                "-tls1_3",
-                "-alpn",
-                "h2",
-                "-connect",
-                target,
-                "-servername",
-                server_name,
-                "-verify_hostname",
-                server_name,
-                "-verify_return_error",
-                "-no_ign_eof",
-            ]);
-            ca(&mut probe, trust_ca.as_deref());
-            let outcome = checked_output(probe, None, "validate REALITY target TLS").await?;
-            let handshake = String::from_utf8_lossy(&outcome.stdout);
-            ensure!(
-                handshake.lines().any(|line| line == "ALPN protocol: h2"),
-                "REALITY target did not negotiate h2 over trusted TLS 1.3"
-            );
+            check_reality_target(target, server_name, trust_ca.as_deref()).await?;
         }
     }
+    Ok(())
+}
+
+pub async fn check_reality_target(
+    target: &str,
+    server_name: &str,
+    trust_ca: Option<&Path>,
+) -> Result<()> {
+    valid_server_name(server_name)?;
+    let mut probe = openssl();
+    probe.args([
+        "s_client",
+        "-tls1_3",
+        "-alpn",
+        "h2",
+        "-connect",
+        target,
+        "-servername",
+        server_name,
+        "-verify_hostname",
+        server_name,
+        "-verify_return_error",
+        "-no_ign_eof",
+    ]);
+    ca(&mut probe, trust_ca);
+    let outcome = checked_output(probe, None, "validate REALITY target TLS").await?;
+    let handshake = String::from_utf8_lossy(&outcome.stdout);
+    ensure!(
+        handshake.lines().any(|line| line == "ALPN protocol: h2"),
+        "REALITY target did not negotiate h2 over trusted TLS 1.3"
+    );
     Ok(())
 }
 

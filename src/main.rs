@@ -178,13 +178,24 @@ mod cli {
         Ok(())
     }
 
+    fn managed_tls_name(layout: &Layout) -> Result<Option<String>> {
+        let config: config::Config = store::load_private(&layout.state, "instance.json")?;
+        let managed = ftlnav_ops::certificate::Certificates::new(layout).managed_paths();
+        Ok(config
+            .endpoints
+            .into_iter()
+            .find_map(|endpoint| match endpoint.core {
+                config::EngineConfig::Hysteria2 {
+                    certificate,
+                    key,
+                    server_name,
+                    ..
+                } if certificate == managed.certificate && key == managed.key => Some(server_name),
+                _ => None,
+            }))
+    }
+
     async fn execute(options: Options) -> Result<Option<Value>> {
-        let layout = Layout::resolve(
-            Product::Outpost,
-            options.instance.as_deref(),
-            options.data_dir,
-        )?;
-        let root = &layout.state;
         let profile = options.profile.as_deref();
         let can_prompt = !options.json && terminal::interactive();
         let action = match options.action {
@@ -209,12 +220,36 @@ mod cli {
             },
             None => Action::Status,
         };
+        let instance = if matches!(&action, Action::Init { yes: false, .. })
+            && can_prompt
+            && options.instance.is_none()
+            && options.data_dir.is_none()
+        {
+            let Some(instance) = terminal::input("Instance name", "default", true)? else {
+                return Ok(None);
+            };
+            Some(instance)
+        } else {
+            options.instance
+        };
+        let layout = Layout::resolve(Product::Outpost, instance.as_deref(), options.data_dir)?;
+        let root = &layout.state;
         let result = match action {
             Action::Init {
                 inputs,
                 yes,
                 install_service,
             } => {
+                if can_prompt && !yes && root.join("instance.json").try_exists()? {
+                    let domain = managed_tls_name(&layout)?;
+                    return ftlnav_ops::setup::manage(
+                        &layout,
+                        profile,
+                        domain.as_deref(),
+                        &terminal::SETUP,
+                    )
+                    .await;
+                }
                 ensure!(
                     !root.join("instance.json").exists(),
                     "this Outpost is already initialized"
@@ -242,15 +277,7 @@ mod cli {
                 } else {
                     install_service
                 };
-                let installs = operations::needs_provision(&inputs);
-                if installs
-                    && !yes
-                    && terminal::confirm(
-                        "Download the selected cores or obtain the configured certificate and initialize this Outpost?",
-                    )? != Some(true)
-                {
-                    return Ok(None);
-                }
+                operations::preflight(&inputs).await?;
                 let needs_hysteria = inputs.hysteria.is_some()
                     || inputs.protocols.as_ref().is_some_and(|protocols| {
                         protocols.contains(&operations::Protocol::Hysteria2)
@@ -275,7 +302,7 @@ mod cli {
                         .or(inputs.advertise_host.as_deref())
                         .context("Hysteria2 TLS hostname is required")?;
                     let Some(options) =
-                        command::ask_acme(host, terminal::input, terminal::confirm)?
+                        ftlnav_ops::setup::ask(&layout, host, &terminal::SETUP).await?
                     else {
                         return Ok(None);
                     };
@@ -283,6 +310,42 @@ mod cli {
                 } else {
                     None
                 };
+                if can_prompt && !yes {
+                    let reality = inputs.xray.is_some()
+                        || inputs
+                            .protocols
+                            .as_ref()
+                            .is_some_and(|items| items.contains(&operations::Protocol::Reality));
+                    let hysteria_ports = needs_hysteria
+                        .then(|| config::ports(inputs.hysteria_bind, inputs.hysteria_port))
+                        .transpose()?;
+                    let reality_ports = reality
+                        .then(|| config::ports(inputs.xray_bind, inputs.xray_port))
+                        .transpose()?;
+                    terminal::summary(&json!({
+                        "instance": layout.name, "state": root,
+                        "public_host": inputs.advertise_host,
+                        "hysteria_udp": hysteria_ports.map(|ports| ports.0),
+                        "hysteria_public_port": hysteria_ports.map(|ports| ports.1),
+                        "reality_tcp": reality_ports.map(|ports| ports.0),
+                        "reality_public_port": reality_ports.map(|ports| ports.1),
+                        "reality_target": inputs.reality_target, "reality_sni": inputs.reality_server_name,
+                        "certificate": guided_cert.as_ref().map(|plan| plan.method()),
+                        "install_service": install_service,
+                    }));
+                    if terminal::confirm(
+                        "Apply this configuration and provision the selected components?",
+                    )? != Some(true)
+                    {
+                        return Ok(None);
+                    }
+                }
+                store::create_directory(root)?;
+                let lock = store::service_lock(root)?;
+                ensure!(
+                    !root.join("instance.json").try_exists()?,
+                    "this Outpost was initialized while setup was open"
+                );
                 let inputs = operations::prepare(&layout, profile, inputs, guided_cert).await?;
                 let config = config::build(inputs)?;
                 operations::check(&config, true).await?;
@@ -292,40 +355,25 @@ mod cli {
                         json!({"bind": endpoint.bind, "client": endpoint.published(EndpointHealth::Unknown)})
                     }).collect::<Vec<_>>()
                 });
-                if !yes && !installs {
-                    println!("{}", serde_json::to_string_pretty(&preview)?);
-                    if terminal::confirm("Write this instance configuration?")? != Some(true) {
-                        return Ok(None);
-                    }
-                }
-                store::create_directory(root)?;
-                {
-                    let _lock = store::service_lock(root)?;
+                store::private_write(root, "instance.json", &serde_json::to_vec_pretty(&config)?)?;
+                drop(lock);
+                let managed = command::finish_setup(&layout, install_service).await;
+                if yes && install_service {
                     ensure!(
-                        !root.join("instance.json").exists(),
-                        "this Outpost is already initialized"
+                        managed.pointer("/service/active").and_then(Value::as_bool) == Some(true),
+                        "configuration saved, but the user service failed: {}",
+                        managed["service"]
                     );
-                    store::private_write(
-                        root,
-                        "instance.json",
-                        &serde_json::to_vec_pretty(&config)?,
-                    )?;
                 }
-                let managed = if install_service {
-                    Some(
-                        command::service(
-                            &layout,
-                            ServiceAction::Install {
-                                enable: true,
-                                start: true,
-                            },
-                        )
-                        .await?,
-                    )
-                } else {
-                    None
-                };
-                json!({"initialized": true, "configuration": preview, "managed_service": managed})
+                json!({"initialized": true, "configuration": preview,
+                       "managed_service": install_service.then(|| &managed["service"]),
+                       "renewal": managed["renewal"],
+                       "service_state": if managed.pointer("/service/active").and_then(Value::as_bool) == Some(true) {
+                           "running"
+                       } else {
+                           "configured"
+                       },
+                       "next": "Accept a Hub invitation with ftlnav-outpost hub join"})
             }
             Action::Serve => {
                 service::run(root).await?;
@@ -420,7 +468,23 @@ mod cli {
             }
             Action::Instances => json!({"instances": layout.list()?}),
             Action::Core { action } => operations::core(&layout, action).await?,
-            Action::Cert { action } => command::certificate(&layout, profile, action).await?,
+            Action::Cert { action } => {
+                if let CertificateAction::Setup { host } = &action
+                    && root.join("instance.json").try_exists()?
+                {
+                    ensure!(
+                        managed_tls_name(&layout)?.as_deref() == Some(host),
+                        "use the configured hostname of a managed TLS listener"
+                    );
+                }
+                command::certificate(
+                    &layout,
+                    profile,
+                    action,
+                    can_prompt.then_some(&terminal::SETUP),
+                )
+                .await?
+            }
             Action::Service { action } => command::service(&layout, action).await?,
             Action::Backup { action } => match action {
                 BackupAction::Create { output } => command::backup(&layout, &output)?,

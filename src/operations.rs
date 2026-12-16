@@ -102,18 +102,11 @@ pub async fn core(layout: &Layout, action: CoreAction) -> Result<Value> {
     }
 }
 
-pub fn needs_provision(input: &InitArgs) -> bool {
-    input.protocols.as_ref().is_some_and(|values| {
-        (values.contains(&Protocol::Hysteria2) && input.hysteria.is_none())
-            || (values.contains(&Protocol::Reality) && input.xray.is_none())
-    }) || (input.hysteria.is_some() && input.tls_cert.is_none() && input.tls_key.is_none())
-}
-
 pub async fn prepare(
     layout: &Layout,
     profile: Option<&Path>,
     mut input: InitArgs,
-    guided_cert: Option<ftlnav_ops::certificate::Options>,
+    guided_cert: Option<ftlnav_ops::setup::Setup>,
 ) -> Result<InitArgs> {
     if let Some(protocols) = &input.protocols {
         ensure!(!protocols.is_empty(), "choose at least one protocol");
@@ -148,6 +141,52 @@ pub async fn prepare(
         }
     }
     Ok(input)
+}
+
+pub async fn preflight(input: &InitArgs) -> Result<()> {
+    use crate::config::{ports, validate_target};
+
+    crate::config::validate_init(input)?;
+    let enabled = |protocol| {
+        input
+            .protocols
+            .as_ref()
+            .is_some_and(|values| values.contains(&protocol))
+    };
+    if input.hysteria.is_some() || enabled(Protocol::Hysteria2) {
+        let (bind, _) = ports(input.hysteria_bind, input.hysteria_port)?;
+        UdpSocket::bind(bind).context("Hysteria2 UDP listener unavailable")?;
+        match (&input.tls_cert, &input.tls_key) {
+            (Some(certificate), Some(key)) => {
+                let host = input
+                    .tls_server_name
+                    .as_deref()
+                    .or(input.advertise_host.as_deref())
+                    .context("missing Hysteria2 TLS hostname")?;
+                ftlnav_ops::certificate::verify(certificate, key, input.tls_ca.as_deref(), host)
+                    .await?;
+            }
+            (None, None) => {}
+            _ => anyhow::bail!("supply both Hysteria2 TLS certificate and private key"),
+        }
+    }
+    if input.xray.is_some() || enabled(Protocol::Reality) {
+        let (bind, _) = ports(input.xray_bind, input.xray_port)?;
+        let listener = TcpListener::bind(bind).context("Xray TCP listener unavailable")?;
+        let target = validate_target(
+            input
+                .reality_target
+                .as_deref()
+                .context("missing REALITY target")?,
+        )?;
+        let server_name = input
+            .reality_server_name
+            .as_deref()
+            .context("missing REALITY SNI")?;
+        engine::check_reality_target(&target, server_name, input.reality_ca.as_deref()).await?;
+        drop(listener);
+    }
+    Ok(())
 }
 
 pub async fn check(config: &Config, listeners: bool) -> Result<()> {

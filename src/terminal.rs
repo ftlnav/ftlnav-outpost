@@ -204,6 +204,28 @@ pub(crate) fn input(label: &str, initial: &str, required: bool) -> Result<Option
     submitted(session(locale())?.input(label, initial, required))
 }
 
+fn choose(
+    title: &str,
+    tasks: &[(&'static str, &'static str, &'static str)],
+) -> Result<Option<&'static str>> {
+    let Some(first) = tasks.first() else {
+        return Ok(None);
+    };
+    let locale = locale();
+    let choices = tasks
+        .iter()
+        .map(|(id, en, zh)| Choice::new(*id, translate(locale, en, zh), ""))
+        .collect::<Vec<_>>();
+    submitted(session(locale)?.select(title, &choices, &first.0))
+}
+
+pub(crate) const SETUP: ftlnav_ops::setup::Prompts = ftlnav_ops::setup::Prompts {
+    choose,
+    input,
+    secret: read_secret,
+    confirm,
+};
+
 pub(crate) fn summary(value: &serde_json::Value) {
     if let Some(rows) = value.as_array() {
         if rows.is_empty() {
@@ -246,8 +268,10 @@ pub(crate) fn summary(value: &serde_json::Value) {
         if let Some(endpoints) = row.get("endpoints") {
             summary(endpoints);
         }
-        if let Some(configuration) = row.get("configuration") {
-            summary(configuration);
+        for field in ["configuration", "managed_service", "service", "renewal"] {
+            if let Some(value) = row.get(field).filter(|item| item.is_object()) {
+                summary(value);
+            }
         }
     }
 }
@@ -278,10 +302,6 @@ impl Wizard {
     ) -> Result<String> {
         let label = translate(self.locale, en, zh);
         Ok(submitted(self.prompt.input(label, default, required))?.ok_or(Cancelled)?)
-    }
-
-    fn file(&mut self, en: &'static str, zh: &'static str, default: &str) -> Result<PathBuf> {
-        Ok(PathBuf::from(self.text(en, zh, default, true)?))
     }
 
     fn optional_file(&mut self, en: &'static str, zh: &'static str) -> Result<Option<PathBuf>> {
@@ -350,25 +370,6 @@ impl Wizard {
         ))?
         .ok_or(Cancelled)?;
         if protocols.contains(&Protocol::Hysteria2) {
-            if input.hysteria.is_none() {
-                input.hysteria = self.optional_file(
-                    "Hysteria2 binary (blank downloads the verified release)",
-                    "Hysteria2 路径（留空下载已校验版本）",
-                )?;
-            }
-            if input.tls_cert.is_none() {
-                input.tls_cert = self.optional_file(
-                    "External fullchain (blank uses managed TLS)",
-                    "外部 TLS 完整证书链（留空使用受管证书）",
-                )?;
-            }
-            if input.tls_cert.is_some() && input.tls_key.is_none() {
-                input.tls_key = Some(self.file("TLS private key", "TLS 私钥路径", "")?);
-            }
-            if input.tls_cert.is_some() && input.tls_ca.is_none() {
-                input.tls_ca =
-                    self.optional_file("Optional private CA bundle", "私有 CA 证书链（选填）")?;
-            }
             if custom_ports && input.hysteria_bind.is_none() {
                 input.hysteria_bind =
                     Some(self.parse("Hysteria2 UDP bind", "Hysteria2 UDP 监听", DEFAULT_BIND)?);
@@ -383,12 +384,6 @@ impl Wizard {
             }
         }
         if protocols.contains(&Protocol::Reality) {
-            if input.xray.is_none() {
-                input.xray = self.optional_file(
-                    "Xray binary (blank downloads the verified release)",
-                    "Xray 路径（留空下载已校验版本）",
-                )?;
-            }
             if input.reality_target.is_none() {
                 input.reality_target = Some(self.text(
                     "Authorized REALITY TLS target host:port",
@@ -400,6 +395,17 @@ impl Wizard {
             if input.reality_server_name.is_none() {
                 input.reality_server_name =
                     Some(self.text("REALITY server name", "REALITY 服务端名称", "", true)?);
+            }
+            let authorized = submitted(self.prompt.confirm(
+                translate(
+                    self.locale,
+                    "Confirm you are authorized to use this independent TLS target?",
+                    "确认获准使用此独立 TLS 目标？",
+                ),
+                false,
+            ))?;
+            if authorized != Some(true) {
+                return Err(Cancelled.into());
             }
             if input.reality_ca.is_none() {
                 input.reality_ca =
