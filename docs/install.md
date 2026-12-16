@@ -46,7 +46,7 @@ reality_server_name = "edge-tls.example.test"
 
 When executable paths are omitted with `--protocols`, Outpost downloads the selected Linux release, verifies its fixed checksum and caches the executable. `core list` checks the cache, `core install reality --archive FILE` imports the original verified upstream archive, `core use reality` switches the selected instance to the managed version, and `core rollback reality` restores its previous executable. The Hysteria2 selector is `hysteria2`.
 
-To use existing TLS material, supply `--tls-cert` and `--tls-key`, or import it into the instance first.
+To use existing TLS material, supply `--tls-cert` and `--tls-key`, or import it into the instance first. Importing assigns renewal to the external issuer. After the issuer renews the certificate, run `cert import` again to activate the new pair. An existing FTL Nav renewal timer skips the imported pair until you run `cert issue`.
 
 ```sh
 ftlnav-outpost --instance edge cert import --host edge.example.test \
