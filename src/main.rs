@@ -203,10 +203,7 @@ mod cli {
                 ui::intro(ui::text("FTL Nav Outpost"))?;
             }
             if cancellable {
-                tokio::select! {
-                    result = execute(options) => result,
-                    signal = tokio::signal::ctrl_c() => { signal?; Ok(None) }
-                }
+                ui::interruptible(execute(options)).await
             } else {
                 execute(options).await
             }
