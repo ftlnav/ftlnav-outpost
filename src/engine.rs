@@ -32,7 +32,11 @@ pub struct EngineFleet {
 }
 
 impl EngineFleet {
-    pub async fn start(root: &Path, endpoints: &[EndpointConfig]) -> Result<Self> {
+    pub async fn start(
+        root: &Path,
+        endpoints: &[EndpointConfig],
+        allow_reality: bool,
+    ) -> Result<Self> {
         ensure!(
             cfg!(target_os = "linux"),
             "proxy engine supervision requires Linux"
@@ -43,9 +47,11 @@ impl EngineFleet {
         for endpoint in endpoints {
             ensure!(!slots.contains_key(&endpoint.id), "duplicate endpoint id");
             let mut slot = Slot::new(dir.join(endpoint.id.to_string()), endpoint.clone()).await?;
-            slot.start()
-                .await
-                .with_context(|| format!("could not start endpoint {}", endpoint.id))?;
+            if allow_reality || !matches!(endpoint.core, EngineConfig::XrayReality { .. }) {
+                slot.start()
+                    .await
+                    .with_context(|| format!("could not start endpoint {}", endpoint.id))?;
+            }
             slots.insert(endpoint.id, slot);
         }
         Ok(Self { slots })
@@ -68,12 +74,81 @@ impl EngineFleet {
         result
     }
 
+    /// Replace exactly one owned process. All other slots, including their
+    /// authenticators and process start times, stay untouched.
+    pub async fn replace(&mut self, endpoint: EndpointConfig) -> Result<()> {
+        let id = endpoint.id;
+        let old = self.slots.get_mut(&id).context("unknown engine endpoint")?;
+        let prior = old.endpoint.clone();
+        old.stop().await?;
+        let dir = old.dir.clone();
+        let candidate = Slot::new(dir, endpoint).await;
+        let mut candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(failure) => {
+                old.endpoint = prior;
+                if let Err(recovery) = async {
+                    old.start().await?;
+                    old.apply(&[]).await
+                }
+                .await
+                {
+                    let _ = old.stop().await;
+                    bail!(
+                        "target authenticator failed ({failure}); prior target could not recover ({recovery})"
+                    );
+                }
+                bail!("target authenticator failed and prior target was restored: {failure}");
+            }
+        };
+        let result = async {
+            candidate.start().await?;
+            candidate.apply(&[]).await
+        }
+        .await;
+        if let Err(failure) = result {
+            let _ = candidate.stop().await;
+            // Reopen empty. The caller re-evaluates authorization after startup.
+            old.endpoint = prior;
+            if let Err(recovery) = async {
+                old.start().await?;
+                old.apply(&[]).await
+            }
+            .await
+            {
+                let _ = old.stop().await;
+                bail!(
+                    "target core failed ({failure}); prior target could not recover ({recovery})"
+                );
+            }
+            bail!("target core failed and prior target was restored: {failure}");
+        }
+        self.slots.insert(id, candidate);
+        Ok(())
+    }
+
     pub fn health(&mut self, endpoint_id: Uuid) -> EndpointHealth {
         if self.slots.get_mut(&endpoint_id).is_some_and(Slot::alive) {
             EndpointHealth::Ready
         } else {
             EndpointHealth::Unavailable
         }
+    }
+
+    pub fn pid(&self, endpoint_id: Uuid) -> Option<u32> {
+        self.slots
+            .get(&endpoint_id)?
+            .child
+            .as_ref()
+            .and_then(Child::id)
+    }
+
+    pub async fn stop_one(&mut self, endpoint_id: Uuid) -> Result<()> {
+        self.slots
+            .get_mut(&endpoint_id)
+            .context("unknown engine endpoint")?
+            .stop()
+            .await
     }
 
     pub fn metrics(&self) -> Vec<serde_json::Value> {
@@ -105,7 +180,15 @@ impl EngineFleet {
 }
 
 pub async fn check_endpoint(endpoint: &EndpointConfig) -> Result<()> {
-    tls::validate_material(endpoint, true).await?;
+    check_endpoint_material(endpoint, true).await
+}
+
+pub async fn check_endpoint_without_target(endpoint: &EndpointConfig) -> Result<()> {
+    check_endpoint_material(endpoint, false).await
+}
+
+async fn check_endpoint_material(endpoint: &EndpointConfig, probe: bool) -> Result<()> {
+    tls::validate_material(endpoint, probe).await?;
     let mut program = process::command(endpoint_executable(endpoint), None);
     program.arg("version");
     process::checked_output(program, None, "proxy core version check").await?;

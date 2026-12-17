@@ -2,7 +2,7 @@ use crate::{
     app::{App, Command, Job},
     config::Config,
     federation::{self, Exchange, Reply},
-    store,
+    operations, store,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ftlnav_spec::MAX_BODY_BYTES;
@@ -44,8 +44,11 @@ pub async fn call(root: &Path, command: Command) -> Result<Value> {
     }
 }
 
-pub async fn run(root: &Path) -> Result<()> {
+pub async fn run(layout: &ftlnav_ops::instance::Layout) -> Result<()> {
+    let root = layout.state.as_path();
     let _lock = store::service_lock(root)?;
+    operations::recover_transaction(root)?;
+    crate::activation::recover_before_start(layout).await?;
     let config: Config = store::load_private(root, "instance.json")?;
     let socket = root.join("admin.sock");
     let listener = local_listener(&socket)?;
@@ -118,14 +121,25 @@ async fn exchange(job: Job) -> (Uuid, Result<Reply>, bool) {
 }
 
 async fn local_request(mut stream: UnixStream, app: Arc<Mutex<App>>) -> Result<()> {
-    let request: Command = time::timeout(Duration::from_secs(3), receive(&mut stream)).await??;
-    let response = match app.lock().await.admin(request).await {
+    use ftlnav_ops::local_admin::{self as api, Frame};
+    let outcome = match api::receive(&mut stream).await {
+        Ok(Frame::Read(request)) => {
+            let observation = app.lock().await.snapshot(&request);
+            match observation {
+                Ok(view) => view.encode().await.map_err(anyhow::Error::msg),
+                Err(code) => Err(anyhow::Error::msg(code)),
+            }
+        }
+        Ok(Frame::Legacy(command)) => app.lock().await.admin(command).await,
+        Err(code) => Err(anyhow::Error::msg(code)),
+    };
+    let response = match outcome {
         Ok(result) => Response::Success { result },
         Err(error) => Response::Error {
             error: error.to_string(),
         },
     };
-    send(&mut stream, &response).await
+    time::timeout(Duration::from_secs(3), send(&mut stream, &response)).await?
 }
 
 async fn send(stream: &mut UnixStream, value: &impl Serialize) -> Result<()> {

@@ -13,6 +13,7 @@ Outpost 是 Rust 服务，管理自身代理入口、Hub 本地授权和客户�
 ## 快速开始
 
 校验并安装 Linux x86_64 候选归档，然后运行 `ftlnav-outpost init`。按需选择 Hysteria2、VLESS+REALITY 或同时启用。每个命名实例独立管理核心、证书和用户服务。与 Hub 配对并授予入口后即可为设备提供代理访问。
+初始化时可选择已有授权的外部 REALITY 目标或受管回环 Beacon。用 `endpoint plan` 预览端点变更，用 `status --json` 查看两个核心。可选的 Console 通过带版本的本机只读快照查看服务。
 
 ## 许可证
 

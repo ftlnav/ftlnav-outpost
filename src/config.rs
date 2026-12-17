@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -17,6 +17,13 @@ use ftlnav_spec::{ClientParameters, Endpoint, EndpointHealth, Secret};
 
 pub(crate) const DEFAULT_BIND: &str = "127.0.0.1:18443";
 use ftlnav_spec::{DEFAULT_LEASE_SECS, DEFAULT_SYNC_SECS};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RealityMode {
+    External,
+    Managed,
+}
 
 #[derive(Args, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +64,22 @@ pub struct InitArgs {
     pub reality_ca: Option<PathBuf>,
     #[arg(long)]
     pub reality_server_name: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        help = "External TLS target or this Outpost's managed loopback target"
+    )]
+    pub reality_mode: Option<RealityMode>,
+    #[arg(long, help = "Managed TLS target hostname and REALITY SNI")]
+    pub beacon_host: Option<String>,
+    #[arg(long, help = "Managed TLS loopback port")]
+    pub beacon_port: Option<u16>,
+    #[arg(long, value_name = "PATH")]
+    pub beacon_cert: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
+    pub beacon_key: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
+    pub beacon_ca: Option<PathBuf>,
     #[arg(long)]
     pub xray_bind: Option<SocketAddr>,
     #[arg(long, value_name = "PORT")]
@@ -74,6 +97,17 @@ pub struct Config {
     pub endpoints: Vec<EndpointConfig>,
     pub sync_secs: u64,
     pub lease_max_secs: u64,
+    #[serde(default)]
+    pub beacon: Option<BeaconConfig>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct BeaconConfig {
+    pub hostname: String,
+    pub bind: SocketAddr,
+    pub certificate: PathBuf,
+    pub key: PathBuf,
+    pub trust_ca: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -130,11 +164,78 @@ pub fn validate_init(input: &InitArgs) -> Result<()> {
         (sync_secs + 1..=DEFAULT_LEASE_SECS).contains(&lease_max_secs),
         "maximum lease must exceed the sync interval and cannot exceed 72 hours"
     );
+    if input.reality_mode == Some(RealityMode::Managed) {
+        ensure!(
+            input.xray.is_some()
+                || input
+                    .protocols
+                    .as_ref()
+                    .is_some_and(|p| p.contains(&Protocol::Reality)),
+            "managed Beacon requires REALITY"
+        );
+        ensure!(
+            input.reality_target.is_none(),
+            "managed Beacon selects its own loopback target"
+        );
+        let hostname = required(input.beacon_host.clone(), "--beacon-host")?;
+        ensure!(
+            host(&hostname)?.parse::<IpAddr>().is_err(),
+            "Beacon hostname must be DNS"
+        );
+        ensure!(
+            input
+                .reality_server_name
+                .as_deref()
+                .is_none_or(|sni| sni == hostname),
+            "REALITY SNI must match managed Beacon hostname"
+        );
+        ensure!(
+            input.beacon_cert.is_some() == input.beacon_key.is_some(),
+            "provide both Beacon certificate and key"
+        );
+        let port = input.beacon_port.unwrap_or(28445);
+        ensure!(port != 0, "Beacon port must be nonzero");
+    } else {
+        ensure!(
+            input.beacon_host.is_none()
+                && input.beacon_port.is_none()
+                && input.beacon_cert.is_none()
+                && input.beacon_key.is_none()
+                && input.beacon_ca.is_none(),
+            "Beacon settings require managed REALITY mode"
+        );
+    }
     Ok(())
 }
 
 pub fn build(input: InitArgs) -> Result<Config> {
     validate_init(&input)?;
+    let managed = input.reality_mode == Some(RealityMode::Managed);
+    let beacon = if managed {
+        let hostname = host(&required(input.beacon_host.clone(), "--beacon-host")?)?;
+        let bind = SocketAddr::from(([127, 0, 0, 1], input.beacon_port.unwrap_or(28445)));
+        Some(BeaconConfig {
+            hostname,
+            bind,
+            certificate: absolute_file(
+                &input
+                    .beacon_cert
+                    .context("managed Beacon certificate required")?,
+                "Beacon certificate",
+            )?,
+            key: absolute_file(
+                &input.beacon_key.context("managed Beacon key required")?,
+                "Beacon key",
+            )?,
+            trust_ca: input
+                .beacon_ca
+                .as_deref()
+                .map(|path| absolute_file(path, "Beacon CA"))
+                .transpose()?,
+        })
+    } else {
+        None
+    };
     let name = required(input.name, "--name")?;
     let advertise_host = host(&required(input.advertise_host, "--advertise-host")?)?;
     let sync_secs = input.sync_secs.unwrap_or(DEFAULT_SYNC_SECS);
@@ -186,16 +287,28 @@ pub fn build(input: InitArgs) -> Result<Config> {
 
     if let Some(binary) = input.xray {
         let executable = core_executable(&binary, "Xray")?;
-        let target = validate_target(&required(input.reality_target, "--reality-target")?)?;
-        let trust_ca = input
-            .reality_ca
-            .as_deref()
-            .map(|path| absolute_file(path, "REALITY target CA"))
-            .transpose()?;
-        let server_name = host(&required(
-            input.reality_server_name,
-            "--reality-server-name",
-        )?)?;
+        let target = if let Some(beacon) = &beacon {
+            beacon.bind.to_string()
+        } else {
+            validate_target(&required(input.reality_target, "--reality-target")?)?
+        };
+        let trust_ca = if let Some(beacon) = &beacon {
+            beacon.trust_ca.clone()
+        } else {
+            input
+                .reality_ca
+                .as_deref()
+                .map(|path| absolute_file(path, "REALITY target CA"))
+                .transpose()?
+        };
+        let server_name = if let Some(beacon) = &beacon {
+            beacon.hostname.clone()
+        } else {
+            host(&required(
+                input.reality_server_name,
+                "--reality-server-name",
+            )?)?
+        };
         ensure!(
             server_name.parse::<IpAddr>().is_err(),
             "REALITY server name must be a DNS name"
@@ -223,6 +336,7 @@ pub fn build(input: InitArgs) -> Result<Config> {
             input.reality_target.is_none()
                 && input.reality_ca.is_none()
                 && input.reality_server_name.is_none()
+                && input.reality_mode.is_none()
                 && input.xray_bind.is_none()
                 && input.xray_port.is_none(),
             "REALITY options require --xray"
@@ -239,6 +353,7 @@ pub fn build(input: InitArgs) -> Result<Config> {
         endpoints,
         sync_secs,
         lease_max_secs,
+        beacon,
     })
 }
 
