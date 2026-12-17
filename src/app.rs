@@ -1,5 +1,9 @@
+mod reload;
+mod snapshot;
+
 use crate::{
-    config::Config,
+    beacon::Beacon,
+    config::{Config, EngineConfig},
     engine::EngineFleet,
     federation::{self, Exchange, Pair, Reply, State, now},
     store::{self, Database},
@@ -8,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 use ftlnav_spec::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -18,6 +23,13 @@ pub enum Command {
     Status,
     Endpoints,
     List,
+    Reconfigure {
+        expected_digest: String,
+        target: Uuid,
+        next: Config,
+    },
+    ReloadBeacon,
+    ReloadHysteria,
     Join {
         origin: String,
         hub_id: Uuid,
@@ -40,7 +52,9 @@ pub struct App {
     store: Database,
     state: State,
     engines: EngineFleet,
+    beacon: Option<Beacon>,
     ready: BTreeMap<Uuid, EndpointHealth>,
+    quarantined: BTreeSet<Uuid>,
     retired_authorizations: BTreeMap<Uuid, BTreeSet<Uuid>>,
 }
 
@@ -86,13 +100,30 @@ impl App {
         if !fresh {
             store.write(&state)?;
         }
-        let engines = EngineFleet::start(root, &config.endpoints).await?;
+        let beacon = match &config.beacon {
+            Some(config) => match Beacon::start(config).await {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    eprintln!("managed Beacon unavailable, REALITY disabled: {error}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let engines = EngineFleet::start(
+            root,
+            &config.endpoints,
+            config.beacon.is_none() || beacon.is_some(),
+        )
+        .await?;
         let mut app = Self {
             config,
             store,
             state,
             engines,
+            beacon,
             ready: BTreeMap::new(),
+            quarantined: BTreeSet::new(),
             retired_authorizations,
         };
         app.reconcile().await;
@@ -105,6 +136,9 @@ impl App {
 
     pub async fn stop(&mut self) {
         self.engines.shutdown().await;
+        if let Some(beacon) = &mut self.beacon {
+            beacon.stop();
+        }
     }
 
     fn save(&mut self) -> Result<()> {
@@ -126,6 +160,31 @@ impl App {
 
     pub async fn admin(&mut self, request: Command) -> Result<Value> {
         match request {
+            Command::ReloadHysteria => self.reload_hysteria().await,
+            Command::ReloadBeacon => {
+                let config = self
+                    .config
+                    .beacon
+                    .as_ref()
+                    .context("managed Beacon is not configured")?;
+                if let Some(beacon) = self.beacon.as_ref().filter(|beacon| beacon.alive()) {
+                    beacon.reload(config).await?;
+                } else {
+                    self.beacon = Some(Beacon::start(config).await?);
+                    // Slot::apply starts a dormant process, then installs the
+                    // currently effective credentials. Verify the result.
+                    self.reconcile().await;
+                    for endpoint in &self.config.endpoints {
+                        if matches!(endpoint.core, EngineConfig::XrayReality { .. }) {
+                            ensure!(
+                                self.ready.get(&endpoint.id) == Some(&EndpointHealth::Ready),
+                                "REALITY unavailable after Beacon recovery"
+                            );
+                        }
+                    }
+                }
+                Ok(json!({"beacon":"reloaded","target_restarted":false,"neighbor_restarted":false}))
+            }
             Command::Status => {
                 let instant = now();
                 let enabled = self
@@ -143,7 +202,11 @@ impl App {
                     json!({ "instance_id": self.config.instance_id, "name": self.config.name,
                     "endpoint_count": self.config.endpoints.len(), "pair_count": self.state.pairs.len(),
                     "usable_authorizations": enabled, "endpoints": self.endpoints(),
-                    "core_processes": self.engines.metrics(), "service": "running" }),
+                    "core_processes": self.engines.metrics(), "service": "running",
+                    "beacon":self.config.beacon.as_ref().map(|config| json!({
+                        "mode":"managed","hostname":config.hostname,"bind":config.bind,
+                        "status": if self.beacon.as_ref().is_some_and(Beacon::alive) {"ready"} else {"unavailable"}
+                    })).unwrap_or_else(|| json!({"mode":"external_or_off","status":"not_supported"})) }),
                 )
             }
             Command::Endpoints => Ok(json!(self.endpoints())),
@@ -154,6 +217,11 @@ impl App {
                     .map(|(id, pair)| Self::state_summary(*id, pair))
                     .collect::<Vec<_>>()
             )),
+            Command::Reconfigure {
+                expected_digest,
+                target,
+                next,
+            } => self.reconfigure(expected_digest, target, next).await,
             Command::Join {
                 origin,
                 hub_id,
@@ -284,6 +352,261 @@ impl App {
         }
     }
 
+    fn effective_credentials(&self, endpoint_id: Uuid) -> Vec<(Uuid, ProxyCredential)> {
+        let instant = now();
+        self.state
+            .pairs
+            .values()
+            .flat_map(|pair| {
+                pair.entries.values().filter_map(|entry| {
+                    (entry.desired.endpoint_id == endpoint_id && pair.usable(entry, instant))
+                        .then(|| {
+                            entry
+                                .credential
+                                .clone()
+                                .map(|c| (entry.desired.authz_id, c))
+                        })
+                        .flatten()
+                })
+            })
+            .collect()
+    }
+
+    async fn reconfigure(&mut self, expected: String, target: Uuid, next: Config) -> Result<Value> {
+        let _activation = crate::activation::lock(self.store.root())?;
+        ensure!(
+            !self
+                .store
+                .root()
+                .join("certificate-activation.json")
+                .try_exists()?,
+            "an interrupted certificate operation requires recovery"
+        );
+        let current = self.config.clone();
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(&current)?));
+        ensure!(
+            expected == digest,
+            "stale endpoint plan; inspect the current instance"
+        );
+        ensure!(
+            next.instance_id == current.instance_id
+                && next.name == current.name
+                && next.sync_secs == current.sync_secs
+                && next.lease_max_secs == current.lease_max_secs
+                && serde_json::to_value(&next.beacon)? == serde_json::to_value(&current.beacon)?
+                && next.endpoints.len() == current.endpoints.len(),
+            "endpoint update cannot change instance identity or global settings"
+        );
+        let original = current
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == target)
+            .context("unknown target endpoint")?
+            .clone();
+        let replacement = next
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == target)
+            .context("target endpoint is missing")?
+            .clone();
+        ensure!(
+            next.endpoints
+                .iter()
+                .filter(|endpoint| endpoint.id == target)
+                .count()
+                == 1,
+            "duplicate target endpoint"
+        );
+        ensure!(
+            std::mem::discriminant(&original.core) == std::mem::discriminant(&replacement.core),
+            "changing the endpoint protocol requires a separate migration"
+        );
+        for (prior, proposed) in current.endpoints.iter().zip(&next.endpoints) {
+            ensure!(
+                prior.id == proposed.id,
+                "endpoint IDs and order must stay stable"
+            );
+            if prior.id != target {
+                ensure!(
+                    serde_json::to_value(prior)? == serde_json::to_value(proposed)?,
+                    "update attempted to change an untargeted endpoint"
+                );
+            }
+        }
+        let core_changed =
+            serde_json::to_value(&original.core)? != serde_json::to_value(&replacement.core)?;
+        let restart = original.bind != replacement.bind || core_changed;
+        if original.bind != replacement.bind {
+            match &replacement.core {
+                EngineConfig::Hysteria2 { .. } => {
+                    std::net::UdpSocket::bind(replacement.bind)
+                        .context("new UDP listener is unavailable")?;
+                }
+                EngineConfig::XrayReality { .. } => {
+                    std::net::TcpListener::bind(replacement.bind)
+                        .context("new TCP listener is unavailable")?;
+                }
+            }
+        }
+        if let (
+            Some(config),
+            EngineConfig::XrayReality {
+                target,
+                server_name,
+                trust_ca,
+                ..
+            },
+        ) = (&current.beacon, &replacement.core)
+        {
+            ensure!(
+                target == &config.bind.to_string()
+                    && server_name == &config.hostname
+                    && trust_ca == &config.trust_ca,
+                "a managed REALITY endpoint must use its own Beacon"
+            );
+            ensure!(
+                !restart || self.beacon.as_ref().is_some_and(Beacon::alive),
+                "managed Beacon unavailable"
+            );
+        }
+        if restart {
+            crate::engine::check_endpoint(&replacement).await?;
+        }
+        if serde_json::to_value(&current)? == serde_json::to_value(&next)? {
+            return Ok(json!({"changed":false,"target":target,"target_restarted":false}));
+        }
+        let root = self.store.root().to_path_buf();
+        ensure!(
+            !root.join("endpoint-transaction.json").try_exists()?,
+            "an interrupted endpoint operation requires service recovery"
+        );
+        // Read the rollback history before stopping the target process. A
+        // filesystem failure here must leave the live endpoint untouched.
+        let prior_core = crate::operations::executable(&original);
+        let next_core = crate::operations::executable(&replacement);
+        let history_name = (prior_core != next_core).then_some(match &original.core {
+            EngineConfig::Hysteria2 { .. } => "previous-hysteria.json",
+            EngineConfig::XrayReality { .. } => "previous-xray.json",
+        });
+        let prior_history = crate::operations::prior_history(&root, history_name)?;
+        let record = crate::operations::Transaction {
+            stage: crate::operations::Stage::Applying,
+            original: current.clone(),
+            next: next.clone(),
+            history_name: history_name.map(str::to_owned),
+            prior_history: prior_history.clone(),
+        };
+        crate::store::private_write(
+            &root,
+            "endpoint-transaction.json",
+            &serde_json::to_vec(&record)?,
+        )?;
+        if restart {
+            if let Err(error) = self.engines.replace(replacement).await {
+                let fresh = self.effective_credentials(target);
+                if self.engines.apply(target, &fresh).await.is_err() {
+                    let _ = self.engines.stop_one(target).await;
+                }
+                let health = self.engines.health(target);
+                self.ready.insert(target, health);
+                if health == EndpointHealth::Ready {
+                    let _ = std::fs::remove_file(root.join("endpoint-transaction.json"));
+                } else {
+                    self.quarantined.insert(target);
+                }
+                return Err(error);
+            }
+            let fresh = self.effective_credentials(target);
+            if let Err(error) = self.engines.apply(target, &fresh).await {
+                let _ = self.engines.stop_one(target).await;
+                self.quarantined.insert(target);
+                self.ready.insert(target, EndpointHealth::Unavailable);
+                return Err(error.context("fresh authorization reconcile failed after target switch; recovery is required"));
+            }
+        }
+        // Core history is transactional with the configuration. Preserve an
+        // older rollback choice if persisting the new settings fails.
+        let saved = (|| -> Result<()> {
+            if let Some(name) = history_name {
+                crate::store::private_write(&root, name, &serde_json::to_vec(prior_core)?)?;
+            }
+            crate::store::private_write(
+                &root,
+                "instance.json",
+                &serde_json::to_vec_pretty(&next)?,
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = saved {
+            if restart {
+                if self.engines.replace(original.clone()).await.is_err() {
+                    let _ = self.engines.stop_one(target).await;
+                    self.quarantined.insert(target);
+                    self.ready.insert(target, EndpointHealth::Unavailable);
+                    return Err(error.context("target compensation failed; recovery is required"));
+                }
+                let fresh = self.effective_credentials(target);
+                if self.engines.apply(target, &fresh).await.is_err() {
+                    let _ = self.engines.stop_one(target).await;
+                    self.quarantined.insert(target);
+                    self.ready.insert(target, EndpointHealth::Unavailable);
+                    return Err(
+                        error.context("authorization compensation failed; recovery is required")
+                    );
+                }
+            }
+            let restore = (|| -> Result<()> {
+                crate::store::private_write(
+                    &root,
+                    "instance.json",
+                    &serde_json::to_vec_pretty(&current)?,
+                )?;
+                if let Some(name) = history_name {
+                    if let Some(bytes) = prior_history {
+                        crate::store::private_write(&root, name, &bytes)?;
+                    } else if root.join(name).try_exists()? {
+                        std::fs::remove_file(root.join(name))?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(recovery) = restore {
+                let _ = self.engines.stop_one(target).await;
+                self.quarantined.insert(target);
+                self.ready.insert(target, EndpointHealth::Unavailable);
+                return Err(error.context(format!(
+                    "persistence compensation failed ({recovery}); recovery is required"
+                )));
+            }
+            let _ = std::fs::remove_file(root.join("endpoint-transaction.json"));
+            return Err(error);
+        }
+        self.config = next.clone();
+        let committed = crate::operations::Transaction {
+            stage: crate::operations::Stage::Committed,
+            original: current,
+            next,
+            history_name: history_name.map(str::to_owned),
+            prior_history,
+        };
+        if let Err(error) = crate::store::private_write(
+            &root,
+            "endpoint-transaction.json",
+            &serde_json::to_vec(&committed)?,
+        ) {
+            let _ = self.engines.stop_one(target).await;
+            self.quarantined.insert(target);
+            self.ready.insert(target, EndpointHealth::Unavailable);
+            return Err(error.context("transaction commit failed; target stopped pending recovery"));
+        }
+        let _ = std::fs::remove_file(root.join("endpoint-transaction.json"));
+        self.ready.insert(target, self.engines.health(target));
+        Ok(
+            json!({"changed":true,"target":target,"target_restarted":restart,
+            "neighbor_restarted":false,"config_digest":hex::encode(Sha256::digest(serde_json::to_vec(&self.config)?))}),
+        )
+    }
+
     fn endpoints(&self) -> Vec<Endpoint> {
         self.config
             .endpoints
@@ -300,8 +623,17 @@ impl App {
     }
 
     pub async fn reconcile(&mut self) {
-        let instant = now();
         for endpoint in &self.config.endpoints {
+            let instant = now();
+            if self.quarantined.contains(&endpoint.id)
+                || self.config.beacon.is_some()
+                    && matches!(endpoint.core, EngineConfig::XrayReality { .. })
+                    && !self.beacon.as_ref().is_some_and(Beacon::alive)
+            {
+                let _ = self.engines.stop_one(endpoint.id).await;
+                self.ready.insert(endpoint.id, EndpointHealth::Unavailable);
+                continue;
+            }
             let credentials = self
                 .state
                 .pairs

@@ -1,5 +1,9 @@
 #[cfg(target_os = "linux")]
+mod activation;
+#[cfg(target_os = "linux")]
 mod app;
+#[cfg(target_os = "linux")]
+mod beacon;
 #[cfg(target_os = "linux")]
 mod config;
 #[cfg(target_os = "linux")]
@@ -109,6 +113,11 @@ mod cli {
             #[command(subcommand)]
             action: CertificateAction,
         },
+        /// Renew or schedule the independent managed Beacon certificate.
+        Beacon {
+            #[command(subcommand)]
+            action: BeaconAction,
+        },
         /// Manage the instance's own systemd user unit.
         Service {
             #[command(subcommand)]
@@ -129,6 +138,22 @@ mod cli {
     }
 
     #[derive(Subcommand)]
+    enum BeaconAction {
+        Status,
+        /// Verify and activate an independently issued Beacon certificate.
+        Import {
+            #[arg(long)]
+            certificate: PathBuf,
+            #[arg(long)]
+            key: PathBuf,
+            #[arg(long)]
+            trust_ca: Option<PathBuf>,
+        },
+        Renew,
+        Schedule,
+    }
+
+    #[derive(Subcommand)]
     enum ConfigAction {
         /// Inspect profile values and sources without applying them.
         Inspect {
@@ -140,10 +165,26 @@ mod cli {
     #[derive(Subcommand)]
     enum EndpointAction {
         List,
-        Edit {
+        Plan {
             id: Uuid,
             #[arg(long)]
             bind: Option<std::net::SocketAddr>,
+            #[arg(long)]
+            label: Option<String>,
+            #[arg(long)]
+            advertise_host: Option<String>,
+            #[arg(long)]
+            advertise_port: Option<u16>,
+        },
+        Edit {
+            id: Uuid,
+            /// Refuse an edit if the inspected configuration has changed.
+            #[arg(long)]
+            if_digest: Option<String>,
+            #[arg(long)]
+            bind: Option<std::net::SocketAddr>,
+            #[arg(long)]
+            label: Option<String>,
             #[arg(long)]
             advertise_host: Option<String>,
             #[arg(long)]
@@ -304,11 +345,19 @@ mod cli {
             } => {
                 if can_prompt && !yes && root.join("instance.json").try_exists()? {
                     let domain = managed_tls_name(&layout)?;
-                    return ftlnav_ops::setup::manage(
+                    return ftlnav_ops::setup::manage_with_certificate(
                         &layout,
-                        profile,
                         domain.as_deref(),
                         &terminal::SETUP,
+                        |action| {
+                            crate::activation::certificate(
+                                &layout,
+                                profile,
+                                action,
+                                Some(&terminal::SETUP),
+                                domain.as_deref(),
+                            )
+                        },
                     )
                     .await;
                 }
@@ -373,6 +422,37 @@ mod cli {
                 } else {
                     None
                 };
+                let guided_beacon = if can_prompt
+                    && !yes
+                    && inputs.reality_mode == Some(config::RealityMode::Managed)
+                    && inputs.beacon_cert.is_none()
+                    && inputs.beacon_key.is_none()
+                    && !ftlnav_ops::certificate::Certificates::new(&operations::beacon_layout(
+                        &layout,
+                    ))
+                    .managed_paths()
+                    .certificate
+                    .is_file()
+                {
+                    let host = inputs
+                        .beacon_host
+                        .as_deref()
+                        .context("managed Beacon hostname is required")?;
+                    let Some(plan) = ftlnav_ops::setup::ask_for_section(
+                        &layout,
+                        profile,
+                        host,
+                        &terminal::SETUP,
+                        "beacon",
+                    )
+                    .await?
+                    else {
+                        return Ok(None);
+                    };
+                    Some(plan)
+                } else {
+                    None
+                };
                 if can_prompt && !yes {
                     let reality = inputs.xray.is_some()
                         || inputs
@@ -396,6 +476,10 @@ mod cli {
                         "reality_tcp": reality_ports.map(|ports| ports.0),
                         "reality_public_port": reality_ports.map(|ports| ports.1),
                         "reality_target": inputs.reality_target, "reality_sni": inputs.reality_server_name,
+                        "reality_mode": inputs.reality_mode,
+                        "beacon_host": inputs.beacon_host, "beacon_loopback_port": inputs.beacon_port,
+                        "beacon_certificate": guided_beacon.as_ref().map(|plan| plan.method()),
+                        "beacon_credential": guided_beacon.as_ref().and_then(|plan| plan.credential()),
                         "certificate": guided_cert.as_ref().map(|plan| plan.method()),
                         "certificate_credential": guided_cert.as_ref().and_then(|plan| plan.credential()),
                         "install_service": install_service,
@@ -413,7 +497,9 @@ mod cli {
                     !root.join("instance.json").try_exists()?,
                     "this Outpost was initialized while setup was open"
                 );
-                let inputs = operations::prepare(&layout, profile, inputs, guided_cert).await?;
+                let inputs =
+                    operations::prepare(&layout, profile, inputs, guided_cert, guided_beacon)
+                        .await?;
                 let config = config::build(inputs)?;
                 operations::check(&config, true).await?;
                 let preview = json!({
@@ -443,7 +529,7 @@ mod cli {
                        "next": "Accept a Hub invitation with ftlnav-outpost hub join"})
             }
             Action::Serve => {
-                service::run(root).await?;
+                service::run(&layout).await?;
                 return Ok(None);
             }
             Action::Status if !root.join("admin.sock").exists() => {
@@ -456,14 +542,42 @@ mod cli {
             }
             Action::Status => service::call(root, Command::Status).await?,
             Action::Endpoint { action } => match action {
-                Some(EndpointAction::Edit {
+                Some(EndpointAction::Plan {
                     id,
                     bind,
+                    label,
                     advertise_host,
                     advertise_port,
                 }) => {
-                    operations::edit_endpoint(&layout, id, bind, advertise_host, advertise_port)
-                        .await?
+                    operations::edit_endpoint(
+                        &layout,
+                        id,
+                        bind,
+                        label,
+                        advertise_host,
+                        advertise_port,
+                        operations::Apply::preview(),
+                    )
+                    .await?
+                }
+                Some(EndpointAction::Edit {
+                    id,
+                    if_digest,
+                    bind,
+                    label,
+                    advertise_host,
+                    advertise_port,
+                }) => {
+                    operations::edit_endpoint(
+                        &layout,
+                        id,
+                        bind,
+                        label,
+                        advertise_host,
+                        advertise_port,
+                        operations::Apply::edit(can_prompt, if_digest),
+                    )
+                    .await?
                 }
                 _ if root.join("admin.sock").exists() => {
                     service::call(root, Command::Endpoints).await?
@@ -534,7 +648,7 @@ mod cli {
                     "endpoint_count": config.endpoints.len(), "runtime": root.join("admin.sock").exists()})
             }
             Action::Instances => json!({"instances": layout.list()?}),
-            Action::Core { action } => operations::core(&layout, action).await?,
+            Action::Core { action } => operations::core(&layout, action, can_prompt).await?,
             Action::Cert { action } => {
                 if let CertificateAction::Setup { host } = &action
                     && root.join("instance.json").try_exists()?
@@ -544,13 +658,70 @@ mod cli {
                         "use the configured hostname of a managed TLS listener"
                     );
                 }
-                command::certificate(
+                let host = if root.join("instance.json").try_exists()? {
+                    managed_tls_name(&layout)?
+                } else {
+                    None
+                };
+                crate::activation::certificate(
                     &layout,
                     profile,
                     action,
                     can_prompt.then_some(&terminal::SETUP),
+                    host.as_deref(),
                 )
                 .await?
+            }
+            Action::Beacon { action } => {
+                let config: config::Config = store::load_private(root, "instance.json")?;
+                let beacon = config
+                    .beacon
+                    .as_ref()
+                    .context("managed Beacon is not configured")?;
+                let beacon_layout = operations::beacon_layout(&layout);
+                let certificates = ftlnav_ops::certificate::Certificates::new(&beacon_layout);
+                match action {
+                    BeaconAction::Status => json!({"beacon": "managed", "host": beacon.hostname,
+                        "renewable": certificates.renewable()?, "certificate": beacon.certificate}),
+                    BeaconAction::Import {
+                        certificate,
+                        key,
+                        trust_ca,
+                    } => {
+                        crate::activation::change(
+                            &layout,
+                            None,
+                            CertificateAction::Import {
+                                certificate,
+                                key,
+                                trust_ca,
+                                host: beacon.hostname.clone(),
+                            },
+                            None,
+                            &beacon.hostname,
+                            true,
+                        )
+                        .await?
+                    }
+                    BeaconAction::Renew => {
+                        crate::activation::change(
+                            &layout,
+                            None,
+                            CertificateAction::Renew,
+                            None,
+                            &beacon.hostname,
+                            true,
+                        )
+                        .await?
+                    }
+                    BeaconAction::Schedule => {
+                        ensure!(
+                            certificates.renewable()?,
+                            "Beacon certificate is externally managed"
+                        );
+                        json!({"timer": ftlnav_ops::lifecycle::Services::new(&layout)?.install_beacon_renewal().await?})
+                    }
+                }
             }
             Action::Service { action } => command::service(&layout, action).await?,
             Action::Backup { action } => match action {

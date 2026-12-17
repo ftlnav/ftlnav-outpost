@@ -2,7 +2,7 @@
 use std::{fmt, path::PathBuf, str::FromStr};
 
 use crate::{
-    config::{DEFAULT_BIND, InitArgs},
+    config::{DEFAULT_BIND, InitArgs, RealityMode},
     operations::Protocol,
 };
 
@@ -266,42 +266,98 @@ impl Wizard<'_> {
             )?);
         }
         if protocols.contains(&Protocol::Reality) {
-            input.reality_target = Some(self.field(
-                "reality_target",
-                "Authorized REALITY TLS target host:port",
-                "已授权 REALITY TLS 目标地址和端口",
-                input.reality_target.as_deref(),
-                Field::Target,
-                true,
-            )?);
-            input.reality_server_name = Some(self.field(
-                "reality_server_name",
-                "REALITY server name",
-                "REALITY 服务端名称",
-                input.reality_server_name.as_deref(),
-                Field::Host,
-                true,
-            )?);
-            let authorized = submitted(self.prompt.confirm(
-                translate(
-                    self.locale,
-                    "Confirm you are authorized to use this independent TLS target?",
-                    "确认获准使用此独立 TLS 目标？",
+            let modes = [
+                Choice::new(
+                    RealityMode::External,
+                    translate(
+                        self.locale,
+                        "Authorized external TLS target",
+                        "已授权外部 TLS 目标",
+                    ),
+                    "",
                 ),
-                false,
-            ))?;
-            if authorized != Some(true) {
-                return Err(Cancelled.into());
+                Choice::new(
+                    RealityMode::Managed,
+                    translate(self.locale, "Managed local Beacon", "受管本机 Beacon"),
+                    "",
+                ),
+            ];
+            let mode = submitted(self.prompt.select(
+                translate(self.locale, "REALITY target mode", "REALITY 目标模式"),
+                &modes,
+                &input.reality_mode.unwrap_or(RealityMode::External),
+            ))?
+            .ok_or(Cancelled)?;
+            input.reality_mode = Some(mode);
+            if mode == RealityMode::External {
+                input.reality_target = Some(self.field(
+                    "reality_target",
+                    "Authorized REALITY TLS target host:port",
+                    "已授权 REALITY TLS 目标地址和端口",
+                    input.reality_target.as_deref(),
+                    Field::Target,
+                    true,
+                )?);
+                input.reality_server_name = Some(self.field(
+                    "reality_server_name",
+                    "REALITY server name",
+                    "REALITY 服务端名称",
+                    input.reality_server_name.as_deref(),
+                    Field::Host,
+                    true,
+                )?);
+                let authorized = submitted(self.prompt.confirm(
+                    translate(
+                        self.locale,
+                        "Confirm you are authorized to use this independent TLS target?",
+                        "确认获准使用此独立 TLS 目标？",
+                    ),
+                    false,
+                ))?;
+                if authorized != Some(true) {
+                    return Err(Cancelled.into());
+                }
+                let ca = self.field(
+                    "reality_ca",
+                    "Optional REALITY CA bundle",
+                    "REALITY 私有 CA（选填）",
+                    input.reality_ca.as_deref().and_then(|path| path.to_str()),
+                    Field::File,
+                    false,
+                )?;
+                input.reality_ca = (!ca.is_empty()).then(|| PathBuf::from(ca));
+            } else {
+                let host = self.field(
+                    "beacon_host",
+                    "Managed Beacon hostname and SNI",
+                    "受管 Beacon 域名和 SNI",
+                    input.beacon_host.as_deref(),
+                    Field::Host,
+                    true,
+                )?;
+                input.beacon_host = Some(host.clone());
+                input.reality_server_name = Some(host);
+                input.reality_target = None;
+                input.reality_ca = None;
+                input.beacon_port = Some(self.parse(
+                    "beacon_port",
+                    "Beacon loopback port",
+                    "Beacon 回环端口",
+                    &input.beacon_port.unwrap_or(28445).to_string(),
+                    Field::Port,
+                )?);
+                if submitted(self.prompt.confirm(
+                    translate(
+                        self.locale,
+                        "Manage this local TLS target and certificate?",
+                        "确认管理本机 TLS 目标及其证书？",
+                    ),
+                    false,
+                ))? != Some(true)
+                {
+                    return Err(Cancelled.into());
+                }
             }
-            let ca = self.field(
-                "reality_ca",
-                "Optional REALITY CA bundle",
-                "REALITY 私有 CA（选填）",
-                input.reality_ca.as_deref().and_then(|path| path.to_str()),
-                Field::File,
-                false,
-            )?;
-            input.reality_ca = (!ca.is_empty()).then(|| PathBuf::from(ca));
             if custom_ports {
                 let bind = input.xray_bind.map(|bind| bind.to_string());
                 input.xray_bind = Some(self.parse(
