@@ -1,3 +1,4 @@
+pub(crate) mod admin_v2;
 mod reload;
 mod snapshot;
 
