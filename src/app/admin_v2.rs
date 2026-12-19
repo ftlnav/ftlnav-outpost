@@ -22,6 +22,39 @@ impl App {
         self.config.instance_id.to_string()
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_for_v2_test(dir: &std::path::Path, config: crate::config::Config) -> Self {
+        let (store, state, _): (_, crate::federation::State, _) =
+            crate::store::Database::open(dir).unwrap();
+        Self {
+            config,
+            store,
+            state,
+            engines: crate::engine::EngineFleet::empty(),
+            beacon: None,
+            ready: std::collections::BTreeMap::new(),
+            quarantined: std::collections::BTreeSet::new(),
+            retired_authorizations: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_pair_approved_for_test(&mut self, local_id: Uuid) {
+        let pair = self.state.pairs.get_mut(&local_id).expect("pair exists");
+        pair.remote_approved = true;
+        pair.remote = Some(ftlnav_spec::PairStatus {
+            version: ftlnav_spec::VERSION,
+            hub_id: pair.hub_id,
+            outpost_id: self.config.instance_id,
+            pair_id: Uuid::new_v4(),
+            status: PairState::Active,
+            comparison_code: "1234-5678".into(),
+            pending_until: now() + 3600,
+            hub_approved: true,
+            grant_confirmed: false,
+        });
+    }
+
     pub(crate) fn config_digest(&self) -> String {
         let bytes = serde_json::to_vec(&self.config).unwrap_or_default();
         hex::encode(Sha256::digest(&bytes))

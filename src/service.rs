@@ -54,6 +54,7 @@ struct Shared {
     layout: Layout,
     app: Mutex<App>,
     coordinator: Mutex<v2::OperationCoordinator>,
+    commit_lock: Mutex<()>,
 }
 
 pub async fn run(layout: &ftlnav_ops::instance::Layout) -> Result<()> {
@@ -71,6 +72,7 @@ pub async fn run(layout: &ftlnav_ops::instance::Layout) -> Result<()> {
         layout: layout.clone(),
         app: Mutex::new(app),
         coordinator: Mutex::new(v2::OperationCoordinator::open(root)),
+        commit_lock: Mutex::new(()),
     });
     let local_clients = Arc::new(Semaphore::new(16));
     let mut sync_jobs = JoinSet::new();
@@ -314,11 +316,12 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                 .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode plan failed"))
         }
         Method::OperationsCommit => {
+            // Serialize concurrent v2 commits across both in-app and callback actions.
+            let _commit_guard = shared.commit_lock.lock().await;
             let p: CommitParams = parse_params(&request.params)?;
-            let (current_rev, current_digest) = {
-                let app = shared.app.lock().await;
-                (app.state_revision(), app.config_digest())
-            };
+            // Strict lock order: commit_lock -> app -> coordinator.
+            let mut app = shared.app.lock().await;
+            let (current_rev, current_digest) = (app.state_revision(), app.config_digest());
             let ticket = {
                 let mut coord = shared.coordinator.lock().await;
                 match coord.prepare_commit(
@@ -335,127 +338,169 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                     CommitReady::Execute(ticket) => ticket,
                 }
             };
-            // Release app lock before calling operations::* / activation::* which
-            // call back over admin.sock with Command::Reconfigure / Reload*.
-            let exec: Result<Value, ErrorBody> = match ticket.action {
-                Action::EndpointEdit => {
-                    let id = require_resource_uuid(ticket.resource_id.as_deref())?;
-                    let ep: EndpointEditPayload = parse_params(&ticket.payload)?;
-                    let bind = ep
-                        .bind
-                        .as_deref()
-                        .map(|s| {
-                            s.parse::<std::net::SocketAddr>().map_err(|_| {
-                                ErrorBody::new(ErrorCode::ValidationFailed, "invalid bind address")
-                            })
-                        })
-                        .transpose()?;
-                    operations::edit_endpoint(
-                        &shared.layout,
-                        id,
-                        bind,
-                        ep.label,
-                        ep.advertise_host,
-                        ep.advertise_port,
-                        operations::Apply::edit(false, Some(current_digest.clone())),
-                    )
-                    .await
-                    .map_err(domain_err)
-                }
-                Action::CoreUse => {
-                    let cp: CoreActionPayload = parse_params(&ticket.payload)?;
-                    let protocol = parse_protocol(&cp.protocol)?;
-                    operations::core(
-                        &shared.layout,
-                        operations::CoreAction::Use {
-                            protocol,
-                            archive: cp.archive.map(PathBuf::from),
-                            plan: false,
-                            if_digest: Some(current_digest.clone()),
-                        },
-                        false,
-                    )
-                    .await
-                    .map_err(domain_err)
-                }
-                Action::CoreRollback => {
-                    let cp: CoreActionPayload = parse_params(&ticket.payload)?;
-                    let protocol = parse_protocol(&cp.protocol)?;
-                    operations::core(
-                        &shared.layout,
-                        operations::CoreAction::Rollback {
-                            protocol,
-                            plan: false,
-                            if_digest: Some(current_digest.clone()),
-                        },
-                        false,
-                    )
-                    .await
-                    .map_err(domain_err)
-                }
-                Action::CertificateRenew => {
-                    let host = shared.app.lock().await.managed_tls_host();
-                    crate::activation::certificate(
-                        &shared.layout,
-                        None,
-                        CertificateAction::Renew,
-                        None,
-                        host.as_deref(),
-                    )
-                    .await
-                    .map_err(domain_err)
-                }
-                Action::CertificateSchedule => {
-                    let services =
-                        ftlnav_ops::lifecycle::Services::new(&shared.layout).map_err(domain_err)?;
-                    let timer = services.install_renewal().await.map_err(domain_err)?;
-                    Ok(serde_json::json!({"timer": timer}))
-                }
-                Action::BeaconRenew => {
-                    let host = shared.app.lock().await.beacon_hostname().ok_or_else(|| {
-                        ErrorBody::new(ErrorCode::NotSupported, "managed Beacon not configured")
-                    })?;
-                    crate::activation::change(
-                        &shared.layout,
-                        None,
-                        CertificateAction::Renew,
-                        None,
-                        &host,
-                        true,
-                    )
-                    .await
-                    .map_err(domain_err)
-                }
-                Action::BeaconSchedule => {
-                    let beacon_layout = operations::beacon_layout(&shared.layout);
-                    let renewable = ftlnav_ops::certificate::Certificates::new(&beacon_layout)
-                        .renewable()
-                        .map_err(domain_err)?;
-                    if !renewable {
-                        return Err(ErrorBody::new(
-                            ErrorCode::NotSupported,
-                            "Beacon certificate is externally managed",
-                        ));
-                    }
-                    let services =
-                        ftlnav_ops::lifecycle::Services::new(&shared.layout).map_err(domain_err)?;
-                    let timer = services
-                        .install_beacon_renewal()
-                        .await
-                        .map_err(domain_err)?;
-                    Ok(serde_json::json!({"timer": timer}))
-                }
-                Action::BackupCreate => build_backup(&shared.layout),
-                _ => {
-                    let mut app = shared.app.lock().await;
-                    app.v2_execute_in_app(
+            let is_in_app = matches!(
+                ticket.action,
+                Action::FederationJoin
+                    | Action::FederationGrantUpsert
+                    | Action::FederationRevokePair
+                    | Action::BeaconReload
+            );
+            if is_in_app {
+                // Hold `app` across prepare_commit + SQLite/in-app write + record_outcome
+                // so no concurrent CLI command or second commit can interleave.
+                let exec = app
+                    .v2_execute_in_app(
                         ticket.action,
                         ticket.resource_id.as_deref(),
                         &ticket.payload,
                     )
+                    .await;
+                let rev_after = app.state_revision();
+                let outcome = match exec {
+                    Ok(summary) => CommitOutcome {
+                        state: OperationState::Succeeded,
+                        revision_after: rev_after,
+                        summary: Some(summary),
+                        error: None,
+                        delivery: None,
+                    },
+                    Err(err) => CommitOutcome {
+                        state: OperationState::Failed,
+                        revision_after: rev_after,
+                        summary: None,
+                        error: Some(err),
+                        delivery: None,
+                    },
+                };
+                let mut coord = shared.coordinator.lock().await;
+                let record = coord.record_outcome(&ticket, outcome, v2::now_unix())?;
+                return serde_json::to_value(record).map_err(|_| {
+                    ErrorBody::new(ErrorCode::Unavailable, "encode operation failed")
+                });
+            }
+            // Capture host hints before releasing `app` so operations::* / activation::*
+            // can call back over admin.sock with Command::Reconfigure / Reload*.
+            // `_commit_guard` remains held and write-ahead `running` intent is durable on disk.
+            let managed_tls_host = app.managed_tls_host();
+            let beacon_hostname = app.beacon_hostname();
+            drop(app);
+            let exec: Result<Value, ErrorBody> = async {
+                match ticket.action {
+                    Action::EndpointEdit => {
+                        let id = require_resource_uuid(ticket.resource_id.as_deref())?;
+                        let ep: EndpointEditPayload = parse_params(&ticket.payload)?;
+                        let bind = ep
+                            .bind
+                            .as_deref()
+                            .map(|s| {
+                                s.parse::<std::net::SocketAddr>().map_err(|_| {
+                                    ErrorBody::new(
+                                        ErrorCode::ValidationFailed,
+                                        "invalid bind address",
+                                    )
+                                })
+                            })
+                            .transpose()?;
+                        operations::edit_endpoint(
+                            &shared.layout,
+                            id,
+                            bind,
+                            ep.label,
+                            ep.advertise_host,
+                            ep.advertise_port,
+                            operations::Apply::edit(false, Some(current_digest.clone())),
+                        )
+                        .await
+                        .map_err(domain_err)
+                    }
+                    Action::CoreUse => {
+                        let cp: CoreActionPayload = parse_params(&ticket.payload)?;
+                        let protocol = parse_protocol(&cp.protocol)?;
+                        operations::core(
+                            &shared.layout,
+                            operations::CoreAction::Use {
+                                protocol,
+                                archive: cp.archive.map(PathBuf::from),
+                                plan: false,
+                                if_digest: Some(current_digest.clone()),
+                            },
+                            false,
+                        )
+                        .await
+                        .map_err(domain_err)
+                    }
+                    Action::CoreRollback => {
+                        let cp: CoreActionPayload = parse_params(&ticket.payload)?;
+                        let protocol = parse_protocol(&cp.protocol)?;
+                        operations::core(
+                            &shared.layout,
+                            operations::CoreAction::Rollback {
+                                protocol,
+                                plan: false,
+                                if_digest: Some(current_digest.clone()),
+                            },
+                            false,
+                        )
+                        .await
+                        .map_err(domain_err)
+                    }
+                    Action::CertificateRenew => crate::activation::certificate(
+                        &shared.layout,
+                        None,
+                        CertificateAction::Renew,
+                        None,
+                        managed_tls_host.as_deref(),
+                    )
                     .await
+                    .map_err(domain_err),
+                    Action::CertificateSchedule => {
+                        let services = ftlnav_ops::lifecycle::Services::new(&shared.layout)
+                            .map_err(domain_err)?;
+                        let timer = services.install_renewal().await.map_err(domain_err)?;
+                        Ok(serde_json::json!({"timer": timer}))
+                    }
+                    Action::BeaconRenew => {
+                        let host = beacon_hostname.ok_or_else(|| {
+                            ErrorBody::new(ErrorCode::NotSupported, "managed Beacon not configured")
+                        })?;
+                        crate::activation::change(
+                            &shared.layout,
+                            None,
+                            CertificateAction::Renew,
+                            None,
+                            &host,
+                            true,
+                        )
+                        .await
+                        .map_err(domain_err)
+                    }
+                    Action::BeaconSchedule => {
+                        let beacon_layout = operations::beacon_layout(&shared.layout);
+                        let renewable = ftlnav_ops::certificate::Certificates::new(&beacon_layout)
+                            .renewable()
+                            .map_err(domain_err)?;
+                        if !renewable {
+                            return Err(ErrorBody::new(
+                                ErrorCode::NotSupported,
+                                "Beacon certificate is externally managed",
+                            ));
+                        }
+                        let services = ftlnav_ops::lifecycle::Services::new(&shared.layout)
+                            .map_err(domain_err)?;
+                        let timer = services
+                            .install_beacon_renewal()
+                            .await
+                            .map_err(domain_err)?;
+                        Ok(serde_json::json!({"timer": timer}))
+                    }
+                    Action::BackupCreate => build_backup(&shared.layout),
+                    _ => Err(ErrorBody::new(
+                        ErrorCode::NotSupported,
+                        "unexpected callback action",
+                    )),
                 }
-            };
+            }
+            .await;
             let rev_after = shared.app.lock().await.state_revision();
             let outcome = match exec {
                 Ok(summary) => CommitOutcome {
@@ -463,6 +508,16 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                     revision_after: rev_after,
                     summary: Some(summary),
                     error: None,
+                    delivery: None,
+                },
+                Err(err) if err.code == ErrorCode::Timeout => CommitOutcome {
+                    state: OperationState::OutcomeUnknown,
+                    revision_after: rev_after,
+                    summary: None,
+                    error: Some(ErrorBody::new(
+                        ErrorCode::OutcomeUnknown,
+                        "operation timed out after start; inspect live state before retrying",
+                    )),
                     delivery: None,
                 },
                 Err(err) => CommitOutcome {
@@ -531,5 +586,346 @@ struct SocketCleanup(PathBuf);
 impl Drop for SocketCleanup {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod v2_commit_tests {
+    use super::*;
+    use crate::config::{Config, EndpointConfig, EngineConfig};
+    use std::os::unix::fs::DirBuilderExt;
+
+    fn make_outpost_fixture() -> (PathBuf, Uuid, Config, Layout) {
+        let dir = std::env::temp_dir().join(format!("ftlnav-outpost-svc-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let ep_id = Uuid::new_v4();
+        let config = Config {
+            instance_id: Uuid::new_v4(),
+            name: "test-outpost-svc".into(),
+            endpoints: vec![EndpointConfig {
+                id: ep_id,
+                label: "hy2-svc".into(),
+                bind: "127.0.0.1:29443".parse().unwrap(),
+                advertise_host: "outpost.example.test".into(),
+                advertise_port: 29443,
+                core: EngineConfig::Hysteria2 {
+                    executable: PathBuf::from("/usr/bin/true"),
+                    certificate: dir.join("cert.pem"),
+                    key: dir.join("key.pem"),
+                    trust_ca: None,
+                    server_name: "outpost.example.test".into(),
+                },
+            }],
+            sync_secs: 5,
+            lease_max_secs: 600,
+            beacon: None,
+        };
+        let layout = Layout::resolve(
+            ftlnav_ops::instance::Product::Outpost,
+            None,
+            Some(dir.clone()),
+        )
+        .unwrap();
+        (dir, ep_id, config, layout)
+    }
+
+    fn make_shared(dir: &Path, config: Config, layout: Layout) -> Arc<Shared> {
+        let app = App::open_for_v2_test(dir, config);
+        Arc::new(Shared {
+            layout,
+            app: Mutex::new(app),
+            coordinator: Mutex::new(v2::OperationCoordinator::open(dir)),
+            commit_lock: Mutex::new(()),
+        })
+    }
+
+    fn v2_req(instance_id: &str, method: v2::Method, params: Value) -> v2::Request {
+        v2::Request {
+            request_id: format!("req-{}", Uuid::new_v4()),
+            version: v2::VERSION,
+            product: v2::Product::Outpost,
+            instance_id: instance_id.to_owned(),
+            method,
+            params,
+        }
+    }
+
+    #[tokio::test]
+    async fn outpost_v2_concurrent_commits_serialize_and_reject_stale_revision() {
+        let (dir, ep_id, cfg, layout) = make_outpost_fixture();
+        let inst_id = cfg.instance_id.to_string();
+        let shared = make_shared(&dir, cfg, layout);
+
+        // Create a federation pair via v2 FederationJoin so we can test concurrent grants.
+        let rev0 = shared.app.lock().await.state_revision();
+        let join_plan = handle_v2(
+            &shared,
+            v2_req(
+                &inst_id,
+                v2::Method::OperationsPlan,
+                serde_json::json!({
+                    "actor_id": "op-outpost",
+                    "session_id": "sess-outpost",
+                    "action": "federation.join",
+                    "if_revision": rev0,
+                    "idempotency_key": "idem-join-1",
+                    "payload": {
+                        "origin": "https://hub.example.test:8443",
+                        "hub_id": Uuid::new_v4().to_string(),
+                        "invitation": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    }
+                }),
+            ),
+        )
+        .await
+        .result
+        .unwrap()["plan_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Concurrent duplicate commits of the exact same FederationJoin plan ->
+        // must produce identical operation_id and EXACTLY 1 pair!
+        let join_commit = serde_json::json!({
+            "actor_id": "op-outpost",
+            "session_id": "sess-outpost",
+            "plan_id": join_plan,
+            "idempotency_key": "idem-join-1",
+            "expected_revision": rev0,
+            "confirm": true
+        });
+        let (j1, j2) = tokio::join!(
+            handle_v2(
+                &shared,
+                v2_req(&inst_id, v2::Method::OperationsCommit, join_commit.clone())
+            ),
+            handle_v2(
+                &shared,
+                v2_req(&inst_id, v2::Method::OperationsCommit, join_commit)
+            )
+        );
+        let jop1 = j1.result.expect("first join commit ok");
+        let jop2 = j2.result.expect("second join commit replays ok");
+        assert_eq!(jop1["operation_id"], jop2["operation_id"]);
+        let pairs = shared
+            .app
+            .lock()
+            .await
+            .v2_read_sync(v2::Method::FederationPairs, &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(pairs["total"], 1);
+        let pair_id = pairs["items"][0]["local_id"].as_str().unwrap().to_owned();
+        let pair_uuid = Uuid::parse_str(&pair_id).unwrap();
+        shared
+            .app
+            .lock()
+            .await
+            .mark_pair_approved_for_test(pair_uuid);
+
+        // Two competing grant plans at the SAME revision commit concurrently:
+        // exactly one succeeds, the other MUST fail with `revision_conflict`.
+        let rev1 = shared.app.lock().await.state_revision();
+        let gp1 = handle_v2(
+            &shared,
+            v2_req(
+                &inst_id,
+                v2::Method::OperationsPlan,
+                serde_json::json!({
+                    "actor_id": "op-outpost",
+                    "session_id": "sess-outpost",
+                    "action": "federation.grant_upsert",
+                    "resource_id": pair_id,
+                    "if_revision": rev1,
+                    "idempotency_key": "idem-grant-a",
+                    "payload": {
+                        "endpoints": [ep_id.to_string()],
+                        "quota": 8,
+                        "ttl_secs": 3600
+                    }
+                }),
+            ),
+        )
+        .await
+        .result
+        .unwrap()["plan_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let gp2 = handle_v2(
+            &shared,
+            v2_req(
+                &inst_id,
+                v2::Method::OperationsPlan,
+                serde_json::json!({
+                    "actor_id": "op-outpost",
+                    "session_id": "sess-outpost",
+                    "action": "federation.grant_upsert",
+                    "resource_id": pair_id,
+                    "if_revision": rev1,
+                    "idempotency_key": "idem-grant-b",
+                    "payload": {
+                        "endpoints": [ep_id.to_string()],
+                        "quota": 16,
+                        "ttl_secs": 3600
+                    }
+                }),
+            ),
+        )
+        .await
+        .result
+        .unwrap()["plan_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (gr1, gr2) = tokio::join!(
+            handle_v2(
+                &shared,
+                v2_req(
+                    &inst_id,
+                    v2::Method::OperationsCommit,
+                    serde_json::json!({
+                        "actor_id": "op-outpost",
+                        "session_id": "sess-outpost",
+                        "plan_id": gp1,
+                        "idempotency_key": "idem-grant-a",
+                        "expected_revision": rev1,
+                        "confirm": true
+                    })
+                )
+            ),
+            handle_v2(
+                &shared,
+                v2_req(
+                    &inst_id,
+                    v2::Method::OperationsCommit,
+                    serde_json::json!({
+                        "actor_id": "op-outpost",
+                        "session_id": "sess-outpost",
+                        "plan_id": gp2,
+                        "idempotency_key": "idem-grant-b",
+                        "expected_revision": rev1,
+                        "confirm": true
+                    })
+                )
+            )
+        );
+        let (ok_count, conflict_count) = [&gr1, &gr2].iter().fold((0, 0), |(ok, conf), resp| {
+            if resp.result.is_some() {
+                (ok + 1, conf)
+            } else if resp
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == v2::ErrorCode::RevisionConflict)
+            {
+                (ok, conf + 1)
+            } else {
+                (ok, conf)
+            }
+        });
+        assert_eq!(ok_count, 1);
+        assert_eq!(conflict_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn outpost_v2_mid_commit_crash_recovers_outcome_unknown_without_duplicate_pair() {
+        let (dir, _ep_id, cfg, layout) = make_outpost_fixture();
+        let inst_id = cfg.instance_id.to_string();
+
+        // Phase 1: Write-ahead `running` intent persisted, SQLite pair write succeeds,
+        // then process drops WITHOUT calling `record_outcome` (simulated crash).
+        let (plan_id, op_id, rev0, dig0) = {
+            let mut app = App::open_for_v2_test(&dir, cfg.clone());
+            let mut coord = v2::OperationCoordinator::open(&dir);
+            let rev0 = app.state_revision();
+            let dig0 = app.config_digest();
+            let now = v2::now_unix();
+            let p = v2::PlanParams {
+                actor_id: "op-crash".into(),
+                session_id: "sess-crash".into(),
+                action: v2::Action::FederationJoin,
+                resource_id: None,
+                if_revision: Some(rev0.clone()),
+                if_digest: Some(dig0.clone()),
+                idempotency_key: "idem-outpost-crash-1".into(),
+                payload: serde_json::json!({
+                    "origin": "https://hub.example.test:8443",
+                    "hub_id": Uuid::new_v4().to_string(),
+                    "invitation": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+                }),
+            };
+            let impact = app.v2_plan(p.action, None, &p.payload).unwrap();
+            let plan = coord
+                .create_plan(&p, &rev0, Some(&dig0), impact, now)
+                .unwrap();
+            let commit = v2::CommitParams {
+                actor_id: "op-crash".into(),
+                session_id: "sess-crash".into(),
+                plan_id: plan.plan_id.clone(),
+                idempotency_key: "idem-outpost-crash-1".into(),
+                expected_revision: Some(rev0.clone()),
+                expected_digest: Some(dig0.clone()),
+                confirm: true,
+            };
+            let v2::CommitReady::Execute(ticket) = coord
+                .prepare_commit(&commit, &rev0, Some(&dig0), now)
+                .unwrap()
+            else {
+                panic!("expected execute");
+            };
+            // Domain write persists pair to SQLite; process dies before `record_outcome`!
+            app.v2_execute_in_app(ticket.action, None, &ticket.payload)
+                .await
+                .unwrap();
+            (plan.plan_id, ticket.operation_id, rev0, dig0)
+        };
+
+        // Phase 2: Service restarts -> `running` recovers to `outcome_unknown`,
+        // retry replays `outcome_unknown` and NEVER creates a second pair.
+        let shared = make_shared(&dir, cfg, layout);
+        let get_resp = handle_v2(
+            &shared,
+            v2_req(
+                &inst_id,
+                v2::Method::OperationsGet,
+                serde_json::json!({"id": op_id}),
+            ),
+        )
+        .await;
+        assert_eq!(get_resp.result.unwrap()["state"], "outcome_unknown");
+
+        let retry_resp = handle_v2(
+            &shared,
+            v2_req(
+                &inst_id,
+                v2::Method::OperationsCommit,
+                serde_json::json!({
+                    "actor_id": "op-crash",
+                    "session_id": "sess-crash",
+                    "plan_id": plan_id,
+                    "idempotency_key": "idem-outpost-crash-1",
+                    "expected_revision": rev0,
+                    "expected_digest": dig0,
+                    "confirm": true
+                }),
+            ),
+        )
+        .await;
+        let replayed = retry_resp.result.expect("idempotent replay");
+        assert_eq!(replayed["operation_id"], op_id);
+        assert_eq!(replayed["state"], "outcome_unknown");
+
+        let pairs = shared
+            .app
+            .lock()
+            .await
+            .v2_read_sync(v2::Method::FederationPairs, &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(pairs["total"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
