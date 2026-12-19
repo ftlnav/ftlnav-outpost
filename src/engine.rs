@@ -32,6 +32,13 @@ pub struct EngineFleet {
 }
 
 impl EngineFleet {
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            slots: BTreeMap::new(),
+        }
+    }
+
     pub async fn start(
         root: &Path,
         endpoints: &[EndpointConfig],
