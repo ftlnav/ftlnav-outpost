@@ -1,6 +1,6 @@
 [package]
 name = "ftlnav-outpost"
-version = "0.1.0-rc.8"
+version = "0.1.0-rc.9"
 edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0"
@@ -16,8 +16,8 @@ base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
-ftlnav-ops = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "f72ef9aed425cc1470dfef6ffe56b943553b47de" }
-ftlnav-spec = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "629accd35ab25931418da210043e5d99752ac502" }
+ftlnav-ops = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "b0b7e3aaf12e1cac7bdb3571d253f80d3d74d2b6" }
+ftlnav-spec = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "b0b7e3aaf12e1cac7bdb3571d253f80d3d74d2b6" }
 getrandom = "0.3"
 h2 = "0.4"
 hex = "0.4"

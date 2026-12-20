@@ -59,6 +59,18 @@ pub struct App {
     retired_authorizations: BTreeMap<Uuid, BTreeSet<Uuid>>,
 }
 
+pub struct TelemetryPushJob {
+    pub local_id: Uuid,
+    pub pair_id: Uuid,
+    pub grant_id: Uuid,
+    pub outpost_instance_id: String,
+    pub origin: String,
+    pub ca: Option<PathBuf>,
+    pub secret: Secret,
+    pub allowed_endpoints: BTreeSet<String>,
+    pub allowed_authz: BTreeSet<String>,
+}
+
 pub struct Job {
     pub id: Uuid,
     pub origin: String,
@@ -129,6 +141,91 @@ impl App {
         };
         app.reconcile().await;
         Ok(app)
+    }
+
+    pub fn telemetry_collection_context(
+        &mut self,
+    ) -> (
+        String,
+        Vec<crate::engine::TelemetryTarget>,
+        BTreeMap<Uuid, BTreeSet<String>>,
+    ) {
+        let instant = now();
+        let targets = self.engines.telemetry_targets();
+        let mut active_authz: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
+        for pair in self.state.pairs.values() {
+            for entry in pair.entries.values() {
+                if pair.usable(entry, instant) {
+                    active_authz
+                        .entry(entry.desired.endpoint_id)
+                        .or_default()
+                        .insert(entry.desired.authz_id.to_string());
+                }
+            }
+        }
+        (self.config.instance_id.to_string(), targets, active_authz)
+    }
+
+    pub fn telemetry_push_jobs(&self, now_ts: i64) -> Vec<TelemetryPushJob> {
+        let outpost_instance_id = self.config.instance_id.to_string();
+        let tombstone_secs = ftlnav_ops::telemetry::TOMBSTONE_WINDOW_SECS;
+        let mut jobs = Vec::new();
+        for (&local_id, pair) in &self.state.pairs {
+            if pair.local_revoke || !pair.remote_approved {
+                continue;
+            }
+            let Some(remote) = pair.remote.as_ref() else {
+                continue;
+            };
+            if remote.status != PairState::Active {
+                continue;
+            }
+            let Some(grant) = pair.grant.as_ref() else {
+                continue;
+            };
+            if !grant.enabled || grant.expires_at <= now_ts {
+                continue;
+            }
+            let allowed_endpoints: BTreeSet<String> = grant
+                .allowed_endpoint_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            if allowed_endpoints.is_empty() {
+                continue;
+            }
+            let mut allowed_authz = BTreeSet::new();
+            for entry in pair.entries.values() {
+                if !grant
+                    .allowed_endpoint_ids
+                    .contains(&entry.desired.endpoint_id)
+                {
+                    continue;
+                }
+                let active = pair.usable(entry, now_ts);
+                let in_tombstone = entry
+                    .terminated_at
+                    .is_some_and(|t| now_ts.saturating_sub(t) <= tombstone_secs);
+                if active || in_tombstone {
+                    allowed_authz.insert(entry.desired.authz_id.to_string());
+                }
+            }
+            if allowed_authz.is_empty() {
+                continue;
+            }
+            jobs.push(TelemetryPushJob {
+                local_id,
+                pair_id: remote.pair_id,
+                grant_id: grant.grant_id,
+                outpost_instance_id: outpost_instance_id.clone(),
+                origin: pair.origin.clone(),
+                ca: pair.ca_file.clone(),
+                secret: pair.token.clone(),
+                allowed_endpoints,
+                allowed_authz,
+            });
+        }
+        jobs
     }
 
     pub fn sync_secs(&self) -> u64 {
@@ -344,6 +441,9 @@ impl App {
                     for entry in pair.entries.values_mut() {
                         entry.terminal = true;
                         entry.credential = None;
+                        if entry.terminated_at.is_none() {
+                            entry.terminated_at = Some(now());
+                        }
                     }
                 }
                 self.reconcile().await;

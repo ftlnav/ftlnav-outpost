@@ -109,6 +109,8 @@ pub struct Entry {
     pub credential: Option<ProxyCredential>,
     pub terminal: bool,
     pub expiry: Timestamp,
+    #[serde(default)]
+    pub terminated_at: Option<Timestamp>,
 }
 
 impl Pair {
@@ -222,6 +224,9 @@ impl Pair {
                 for (id, entry) in &mut self.entries {
                     entry.terminal = true;
                     entry.credential = None;
+                    if entry.terminated_at.is_none() {
+                        entry.terminated_at = Some(instant);
+                    }
                     self.terminal_ids.insert(*id);
                 }
             }
@@ -326,13 +331,20 @@ impl Pair {
                 );
                 (None, desired.expires_at)
             };
+            let is_terminal = desired.state == DesiredState::Revoked;
+            let terminated_at = if is_terminal || desired.state != DesiredState::Active {
+                previous.and_then(|p| p.terminated_at).or(Some(instant))
+            } else {
+                None
+            };
             entries.insert(
                 desired.authz_id,
                 Entry {
                     desired: desired.clone(),
                     credential,
-                    terminal: desired.state == DesiredState::Revoked,
+                    terminal: is_terminal,
                     expiry,
+                    terminated_at,
                 },
             );
         }
@@ -340,6 +352,9 @@ impl Pair {
             if !seen.contains(id) {
                 entry.terminal = true;
                 entry.credential = None;
+                if entry.terminated_at.is_none() {
+                    entry.terminated_at = Some(instant);
+                }
             }
         }
         self.terminal_ids.extend(
@@ -415,6 +430,63 @@ pub async fn send(
         }
     };
     Ok(Reply::Sync(decode(response).await?))
+}
+
+pub enum TelemetryPushOutcome {
+    Ack(ftlnav_ops::telemetry::FederationTelemetryAck),
+    NotSupported,
+    Rejected(u16),
+}
+
+pub async fn push_telemetry(
+    origin: String,
+    ca: Option<PathBuf>,
+    secret: Secret,
+    pair_id: Uuid,
+    batch: &ftlnav_ops::telemetry::FederationTelemetryBatch,
+) -> Result<TelemetryPushOutcome> {
+    let client = client(ca.as_ref()).await?;
+    let mut response = client
+        .post(format!("{origin}/v1/pair/{pair_id}/telemetry"))
+        .bearer_auth(&secret.0)
+        .json(batch)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                anyhow::anyhow!("Hub telemetry push timeout")
+            } else if error.is_connect() {
+                anyhow::anyhow!("Hub telemetry connection or TLS validation failed")
+            } else {
+                anyhow::anyhow!("Hub telemetry transport failed")
+            }
+        })?;
+    let code = response.status().as_u16();
+    if matches!(code, 404 | 405 | 501) {
+        return Ok(TelemetryPushOutcome::NotSupported);
+    }
+    if matches!(code, 401 | 403) {
+        return Ok(TelemetryPushOutcome::Rejected(code));
+    }
+    ensure!(
+        response.status().is_success(),
+        "Hub telemetry returned HTTP {code}"
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow::anyhow!("read Hub telemetry response failed"))?
+    {
+        ensure!(
+            body.len() + chunk.len() <= MAX_BODY_BYTES,
+            "Hub telemetry response exceeds limit"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    let ack: ftlnav_ops::telemetry::FederationTelemetryAck =
+        serde_json::from_slice(&body).context("invalid Hub telemetry acknowledgment")?;
+    Ok(TelemetryPushOutcome::Ack(ack))
 }
 
 async fn decode<T: DeserializeOwned>(response: reqwest::Result<reqwest::Response>) -> Result<T> {
