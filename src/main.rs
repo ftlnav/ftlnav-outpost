@@ -509,6 +509,7 @@ mod cli {
                     }).collect::<Vec<_>>()
                 });
                 store::private_write(root, "instance.json", &serde_json::to_vec_pretty(&config)?)?;
+                let _ = ftlnav_ops::local_admin_v2::OperationCoordinator::open(root);
                 drop(lock);
                 let managed = command::finish_setup(&layout, install_service).await;
                 if yes && install_service {
