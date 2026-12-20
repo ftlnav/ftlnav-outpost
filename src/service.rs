@@ -238,7 +238,16 @@ async fn telemetry_loop(shared: Arc<Shared>, mut stop_rx: tokio::sync::watch::Re
                             });
                         }
                         match res {
-                            Ok(counters) => {
+                            Ok(mut counters) => {
+                                // Both Hysteria2 and Xray omit zero-traffic users until their first
+                                // packet arrives. Seeding active authorizations at (0, 0) on healthy
+                                // polls anchors DeltaEngine's baseline cleanly so short first bursts
+                                // are never dropped while preserving reset/epoch safety.
+                                if let Some(ids) = active_authz.get(&target.endpoint_id) {
+                                    for authz_id in ids {
+                                        counters.entry(authz_id.clone()).or_insert((0, 0));
+                                    }
+                                }
                                 for (authz_id, (up_bytes, down_bytes)) in counters {
                                     for (dir, bytes) in [
                                         (Direction::Upload, up_bytes),
