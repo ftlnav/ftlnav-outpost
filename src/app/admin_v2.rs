@@ -131,6 +131,7 @@ impl App {
                 "update".into(),
             ],
             permissions: vec!["read".into(), "write".into()],
+            delivery: None,
         }
     }
 
