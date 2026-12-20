@@ -1297,7 +1297,7 @@ mod v2_commit_tests {
             app.v2_execute_in_app(ticket.action, None, &ticket.payload)
                 .await
                 .unwrap();
-            (plan.plan_id, ticket.operation_id, rev0, dig0)
+            (plan.plan_id, ticket.operation_id.clone(), rev0, dig0)
         };
 
         // Phase 2: Service restarts -> `running` recovers to `outcome_unknown`,
