@@ -28,7 +28,20 @@ pub fn config(
 ) -> Value {
     json!({
         "log": {"access": "none", "loglevel": "none"},
-        "api": {"tag": "local-api", "listen": LISTEN, "services": ["HandlerService"]},
+        "stats": {},
+        "api": {"tag": "local-api", "listen": LISTEN, "services": ["HandlerService", "StatsService"]},
+        "policy": {
+            "levels": {
+                "0": {
+                    "statsUserUplink": true,
+                    "statsUserDownlink": true
+                }
+            },
+            "system": {
+                "statsInboundUplink": true,
+                "statsInboundDownlink": true
+            }
+        },
         "inbounds": [{
             "tag": INBOUND,
             "listen": bind.ip().to_string(),

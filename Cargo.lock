@@ -547,7 +547,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-ops"
 version = "0.1.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=f72ef9aed425cc1470dfef6ffe56b943553b47de#f72ef9aed425cc1470dfef6ffe56b943553b47de"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=b0b7e3aaf12e1cac7bdb3571d253f80d3d74d2b6#b0b7e3aaf12e1cac7bdb3571d253f80d3d74d2b6"
 dependencies = [
  "anyhow",
  "axum",
@@ -560,6 +560,7 @@ dependencies = [
  "hickory-proto",
  "libc",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -575,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "ftlnav-outpost"
-version = "0.1.0-rc.8"
+version = "0.1.0-rc.9"
 dependencies = [
  "anyhow",
  "axum",
@@ -608,7 +609,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-spec"
 version = "1.0.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=629accd35ab25931418da210043e5d99752ac502#629accd35ab25931418da210043e5d99752ac502"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=b0b7e3aaf12e1cac7bdb3571d253f80d3d74d2b6#b0b7e3aaf12e1cac7bdb3571d253f80d3d74d2b6"
 dependencies = [
  "serde",
  "uuid",

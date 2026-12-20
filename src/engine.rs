@@ -27,6 +27,21 @@ use uuid::Uuid;
 use crate::config::{EndpointConfig, EngineConfig};
 use crate::store::{create_directory, private_write};
 
+#[derive(Clone, Debug)]
+pub struct TelemetryTarget {
+    pub endpoint_id: Uuid,
+    pub protocol: &'static str,
+    pub counter_epoch: u64,
+    pub alive: bool,
+    pub source: TelemetrySource,
+}
+
+#[derive(Clone, Debug)]
+pub enum TelemetrySource {
+    Hysteria2 { url: String, secret: String },
+    Xray { dir: PathBuf },
+}
+
 pub struct EngineFleet {
     slots: BTreeMap<Uuid, Slot>,
 }
@@ -89,9 +104,13 @@ impl EngineFleet {
         let prior = old.endpoint.clone();
         old.stop().await?;
         let dir = old.dir.clone();
+        let next_epoch = old.counter_epoch;
         let candidate = Slot::new(dir, endpoint).await;
         let mut candidate = match candidate {
-            Ok(candidate) => candidate,
+            Ok(mut candidate) => {
+                candidate.counter_epoch = next_epoch;
+                candidate
+            }
             Err(failure) => {
                 old.endpoint = prior;
                 if let Err(recovery) = async {
@@ -179,6 +198,42 @@ impl EngineFleet {
         }).collect()
     }
 
+    pub fn telemetry_targets(&mut self) -> Vec<TelemetryTarget> {
+        self.slots
+            .values_mut()
+            .filter_map(|slot| {
+                let alive = slot.alive();
+                let (protocol, source) = match &slot.live {
+                    Live::Hysteria {
+                        stats_url: Some(url),
+                        stats_secret: Some(secret),
+                        ..
+                    } => (
+                        "hysteria2",
+                        TelemetrySource::Hysteria2 {
+                            url: url.clone(),
+                            secret: secret.clone(),
+                        },
+                    ),
+                    Live::Hysteria { .. } => return None,
+                    Live::Reality(_) => (
+                        "vless_reality",
+                        TelemetrySource::Xray {
+                            dir: slot.dir.clone(),
+                        },
+                    ),
+                };
+                Some(TelemetryTarget {
+                    endpoint_id: slot.endpoint.id,
+                    protocol,
+                    counter_epoch: slot.counter_epoch,
+                    alive,
+                    source,
+                })
+            })
+            .collect()
+    }
+
     pub async fn shutdown(&mut self) {
         for slot in self.slots.values_mut() {
             let _ = slot.stop().await;
@@ -213,12 +268,29 @@ struct Slot {
     dir: PathBuf,
     endpoint: EndpointConfig,
     child: Option<Child>,
+    counter_epoch: u64,
     live: Live,
 }
 
 enum Live {
-    Hysteria(HysteriaAuth),
+    Hysteria {
+        auth: HysteriaAuth,
+        stats_url: Option<String>,
+        stats_secret: Option<String>,
+    },
     Reality(BTreeMap<Uuid, Uuid>),
+}
+
+fn generate_stats_secret() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("system randomness unavailable"))?;
+    Ok(hex::encode(bytes))
+}
+
+fn reserve_loopback_port() -> Result<u16> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .context("reserve loopback port for Hysteria trafficStats")?;
+    Ok(listener.local_addr()?.port())
 }
 
 impl Slot {
@@ -228,13 +300,18 @@ impl Slot {
             .canonicalize()
             .context("resolve engine working directory")?;
         let live = match &endpoint.core {
-            EngineConfig::Hysteria2 { .. } => Live::Hysteria(HysteriaAuth::new().await?),
+            EngineConfig::Hysteria2 { .. } => Live::Hysteria {
+                auth: HysteriaAuth::new().await?,
+                stats_url: None,
+                stats_secret: None,
+            },
             EngineConfig::XrayReality { .. } => Live::Reality(BTreeMap::new()),
         };
         Ok(Self {
             dir,
             endpoint,
             child: None,
+            counter_epoch: 0,
             live,
         })
     }
@@ -252,7 +329,11 @@ impl Slot {
                     server_name,
                     ..
                 },
-                Live::Hysteria(auth),
+                Live::Hysteria {
+                    auth,
+                    stats_url,
+                    stats_secret,
+                },
             ) => {
                 std::net::UdpSocket::bind(bind)
                     .context("Hysteria UDP bind address is unavailable")?;
@@ -260,13 +341,22 @@ impl Slot {
                     !auth.task.is_finished(),
                     "Hysteria local authenticator exited"
                 );
+                let stats_port = reserve_loopback_port()?;
+                let secret = generate_stats_secret()?;
+                let listen_addr = format!("127.0.0.1:{stats_port}");
                 let data = json!({
                     "listen": bind.to_string(),
                     "tls": {"cert": certificate, "key": key, "sniGuard": "strict"},
                     "auth": {"type": "http", "http": {"url": &auth.url}},
+                    "trafficStats": {
+                        "listen": listen_addr,
+                        "secret": &secret,
+                    },
                 });
                 ensure!(!server_name.is_empty(), "Hysteria server name is required");
                 private_write(&self.dir, "core.json", &serde_json::to_vec(&data)?)?;
+                *stats_url = Some(format!("http://127.0.0.1:{stats_port}/traffic"));
+                *stats_secret = Some(secret);
                 command.args(["server", "--config", "core.json"]);
                 true
             }
@@ -305,6 +395,7 @@ impl Slot {
         }
         .await;
         if startup.is_ok() {
+            self.counter_epoch = self.counter_epoch.saturating_add(1);
             self.child = Some(child);
         } else {
             process::terminate(&mut child).await?;
@@ -313,7 +404,7 @@ impl Slot {
     }
 
     async fn apply(&mut self, credentials: &[(Uuid, ProxyCredential)]) -> Result<()> {
-        if let Live::Hysteria(auth) = &self.live {
+        if let Live::Hysteria { auth, .. } = &self.live {
             auth.update(credentials)?;
         }
         if !self.alive() {
@@ -338,7 +429,7 @@ impl Slot {
     }
 
     fn alive(&mut self) -> bool {
-        if matches!(&self.live, Live::Hysteria(auth) if auth.task.is_finished()) {
+        if matches!(&self.live, Live::Hysteria { auth, .. } if auth.task.is_finished()) {
             return false;
         }
         self.child
@@ -352,7 +443,7 @@ impl Slot {
                 users.clear();
                 Ok(())
             }
-            Live::Hysteria(auth) => auth.update(&[]),
+            Live::Hysteria { auth, .. } => auth.update(&[]),
         };
         if let Some(child) = &mut self.child {
             process::terminate(child).await?;

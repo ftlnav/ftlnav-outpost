@@ -1,8 +1,8 @@
 use crate::{
     app::{App, Command, Job},
     config::Config,
-    federation::{self, Exchange, Reply},
-    operations, store,
+    federation::{self, Exchange, Reply, TelemetryPushOutcome},
+    operations, store, telemetry_collector,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ftlnav_ops::{
@@ -10,6 +10,11 @@ use ftlnav_ops::{
     instance::Layout,
     local_admin::{self as api, Frame},
     local_admin_v2 as v2,
+    telemetry::{
+        DEFAULT_MAX_STORAGE_BYTES, Direction, FederationTelemetryBatch, MAX_FED_BATCH_BUCKETS,
+        SAMPLE_INTERVAL_SECS, SeriesKey, TELEMETRY_FEDERATION_VERSION, TELEMETRY_SCHEMA_VERSION,
+        TelemetryEvent, TelemetrySeriesQuery, TelemetryStore,
+    },
 };
 use ftlnav_spec::MAX_BODY_BYTES;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -50,11 +55,48 @@ pub async fn call(root: &Path, command: Command) -> Result<Value> {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+struct PairTelemetryPushState {
+    pair_id: String,
+    status: String,
+    last_pushed_seq: u64,
+    last_ack_at: Option<String>,
+    accepted_total: u64,
+    duplicate_total: u64,
+    rejected_total: u64,
+    last_error: Option<String>,
+    #[serde(skip)]
+    backoff_until: Option<Instant>,
+    #[serde(skip)]
+    batch_seq: u64,
+}
+
 struct Shared {
     layout: Layout,
     app: Mutex<App>,
     coordinator: Mutex<v2::OperationCoordinator>,
     commit_lock: Mutex<()>,
+    telemetry: Mutex<TelemetryStore>,
+    telemetry_push: Mutex<BTreeMap<Uuid, PairTelemetryPushState>>,
+}
+
+fn telemetry_max_storage_bytes() -> u64 {
+    std::env::var("FTLNAV_TELEMETRY_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_STORAGE_BYTES)
+}
+
+fn telemetry_push_interval_secs() -> u64 {
+    std::env::var("FTLNAV_TELEMETRY_PUSH_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(15)
+        .clamp(2, 300)
+}
+
+fn open_telemetry_store(root: &Path) -> Result<TelemetryStore> {
+    TelemetryStore::open(root, telemetry_max_storage_bytes())
 }
 
 pub async fn run(layout: &ftlnav_ops::instance::Layout) -> Result<()> {
@@ -68,12 +110,17 @@ pub async fn run(layout: &ftlnav_ops::instance::Layout) -> Result<()> {
     let _socket = SocketCleanup(socket);
     let app = App::start(root, config).await?;
     let sync_secs = app.sync_secs();
+    let telemetry_store = open_telemetry_store(root)?;
     let shared = Arc::new(Shared {
         layout: layout.clone(),
         app: Mutex::new(app),
         coordinator: Mutex::new(v2::OperationCoordinator::open(root)),
         commit_lock: Mutex::new(()),
+        telemetry: Mutex::new(telemetry_store),
+        telemetry_push: Mutex::new(BTreeMap::new()),
     });
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let telemetry_task = tokio::spawn(telemetry_loop(shared.clone(), stop_rx));
     let local_clients = Arc::new(Semaphore::new(16));
     let mut sync_jobs = JoinSet::new();
     let mut pending = BTreeSet::new();
@@ -127,9 +174,242 @@ pub async fn run(layout: &ftlnav_ops::instance::Layout) -> Result<()> {
             }
         }
     }
+    let _ = stop_tx.send(true);
+    let _ = telemetry_task.await;
     sync_jobs.shutdown().await;
     shared.app.lock().await.stop().await;
     Ok(())
+}
+
+async fn telemetry_loop(shared: Arc<Shared>, mut stop_rx: tokio::sync::watch::Receiver<bool>) {
+    let Ok(http_client) = telemetry_collector::build_local_http_client() else {
+        return;
+    };
+    let start_mono = Instant::now();
+    let mut sample_tick = time::interval(Duration::from_secs(SAMPLE_INTERVAL_SECS as u64));
+    sample_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let push_secs = telemetry_push_interval_secs();
+    let mut last_push = Instant::now()
+        .checked_sub(Duration::from_secs(push_secs))
+        .unwrap_or_else(Instant::now);
+    let mut last_retention = Instant::now();
+    let mut seen_epochs: BTreeMap<Uuid, u64> = BTreeMap::new();
+    let mut last_error_event: BTreeMap<Uuid, i64> = BTreeMap::new();
+    let mut watermark_warned = false;
+
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            _ = sample_tick.tick() => {
+                let now_ts = federation::now();
+                let mono_ms = start_mono.elapsed().as_millis() as u64;
+                let (outpost_id, targets, active_authz) = {
+                    let mut app = shared.app.lock().await;
+                    app.telemetry_collection_context()
+                };
+
+                // Poll all cores outside any App/Telemetry mutex.
+                let mut results = Vec::with_capacity(targets.len());
+                for target in targets {
+                    let res = telemetry_collector::poll_target(&http_client, &target).await;
+                    results.push((target, res));
+                }
+
+                {
+                    let mut store = shared.telemetry.lock().await;
+                    for (target, res) in results {
+                        if let Some(prev_epoch) = seen_epochs.insert(target.endpoint_id, target.counter_epoch)
+                            && prev_epoch != target.counter_epoch
+                        {
+                            let _ = store.record_event(TelemetryEvent {
+                                id: format!("core-restart-{}-{}", target.endpoint_id, target.counter_epoch),
+                                ts: now_ts,
+                                severity: "info".into(),
+                                category: "core".into(),
+                                source: "outpost.collector".into(),
+                                title: format!("Core restarted ({})", target.protocol),
+                                detail: Some(format!("counter_epoch advanced {} -> {}", prev_epoch, target.counter_epoch)),
+                                endpoint_id: Some(target.endpoint_id.to_string()),
+                                pair_id: None,
+                            });
+                        }
+                        match res {
+                            Ok(counters) => {
+                                for (authz_id, (up_bytes, down_bytes)) in counters {
+                                    for (dir, bytes) in [
+                                        (Direction::Upload, up_bytes),
+                                        (Direction::Download, down_bytes),
+                                    ] {
+                                        let key = SeriesKey {
+                                            outpost_instance_id: outpost_id.clone(),
+                                            endpoint_id: target.endpoint_id.to_string(),
+                                            protocol: target.protocol.to_owned(),
+                                            authorization_id: authz_id.clone(),
+                                            direction: dir,
+                                            counter_epoch: target.counter_epoch,
+                                        };
+                                        let _ = store.ingest_local_sample(&key, bytes, now_ts, mono_ms);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(ids) = active_authz.get(&target.endpoint_id) {
+                                    for authz_id in ids {
+                                        for dir in [Direction::Upload, Direction::Download] {
+                                            let key = SeriesKey {
+                                                outpost_instance_id: outpost_id.clone(),
+                                                endpoint_id: target.endpoint_id.to_string(),
+                                                protocol: target.protocol.to_owned(),
+                                                authorization_id: authz_id.clone(),
+                                                direction: dir,
+                                                counter_epoch: target.counter_epoch,
+                                            };
+                                            store.record_gap(&key, now_ts);
+                                        }
+                                    }
+                                }
+                                let should_log = last_error_event
+                                    .get(&target.endpoint_id)
+                                    .is_none_or(|prev| now_ts.saturating_sub(*prev) >= 60);
+                                if should_log {
+                                    last_error_event.insert(target.endpoint_id, now_ts);
+                                    let _ = store.record_event(TelemetryEvent {
+                                        id: format!("collector-gap-{}-{now_ts}", target.endpoint_id),
+                                        ts: now_ts,
+                                        severity: "warning".into(),
+                                        category: "telemetry".into(),
+                                        source: "outpost.collector".into(),
+                                        title: format!("Telemetry sample gap ({})", target.protocol),
+                                        detail: Some(v2::sanitize_message(&err.to_string())),
+                                        endpoint_id: Some(target.endpoint_id.to_string()),
+                                        pair_id: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    if last_retention.elapsed() >= Duration::from_secs(60) {
+                        last_retention = Instant::now();
+                        if let Ok(rep) = store.enforce_retention_and_budget(now_ts) {
+                            if rep.watermark_exceeded && !watermark_warned {
+                                watermark_warned = true;
+                                let _ = store.record_event(TelemetryEvent {
+                                    id: format!("telemetry-watermark-{now_ts}"),
+                                    ts: now_ts,
+                                    severity: "warning".into(),
+                                    category: "storage".into(),
+                                    source: "outpost.telemetry".into(),
+                                    title: "Telemetry storage watermark reached".into(),
+                                    detail: Some(format!("db_bytes={}", rep.total_bytes)),
+                                    endpoint_id: None,
+                                    pair_id: None,
+                                });
+                            } else if !rep.watermark_exceeded {
+                                watermark_warned = false;
+                            }
+                        }
+                    }
+                }
+
+                if last_push.elapsed() >= Duration::from_secs(push_secs) {
+                    last_push = Instant::now();
+                    push_federation_telemetry(&shared, now_ts).await;
+                }
+            }
+        }
+    }
+}
+
+async fn push_federation_telemetry(shared: &Shared, now_ts: i64) {
+    let jobs = {
+        let app = shared.app.lock().await;
+        app.telemetry_push_jobs(now_ts)
+    };
+    for job in jobs {
+        let (since_seq, next_batch_seq, skip) = {
+            let mut map = shared.telemetry_push.lock().await;
+            let st = map
+                .entry(job.local_id)
+                .or_insert_with(|| PairTelemetryPushState {
+                    pair_id: job.pair_id.to_string(),
+                    status: "idle".into(),
+                    ..Default::default()
+                });
+            st.pair_id = job.pair_id.to_string();
+            let skip = st.backoff_until.is_some_and(|until| until > Instant::now());
+            (st.last_pushed_seq, st.batch_seq.saturating_add(1), skip)
+        };
+        if skip {
+            continue;
+        }
+        let buckets = {
+            let store = shared.telemetry.lock().await;
+            match store.export_for_grant(
+                &job.allowed_endpoints,
+                &job.allowed_authz,
+                since_seq,
+                MAX_FED_BATCH_BUCKETS,
+            ) {
+                Ok(b) => b,
+                Err(_) => continue,
+            }
+        };
+        if buckets.is_empty() {
+            continue;
+        }
+        let max_seq = buckets
+            .iter()
+            .map(|b| b.last_seq)
+            .max()
+            .unwrap_or(since_seq);
+        let batch = FederationTelemetryBatch {
+            version: TELEMETRY_FEDERATION_VERSION,
+            outpost_instance_id: job.outpost_instance_id.clone(),
+            pair_id: job.pair_id.to_string(),
+            grant_id: job.grant_id.to_string(),
+            sent_at: now_ts,
+            seq: next_batch_seq,
+            buckets,
+            events: Vec::new(),
+        };
+        let outcome =
+            federation::push_telemetry(job.origin, job.ca, job.secret, job.pair_id, &batch).await;
+        let mut map = shared.telemetry_push.lock().await;
+        let st = map.entry(job.local_id).or_default();
+        match outcome {
+            Ok(TelemetryPushOutcome::Ack(ack)) => {
+                st.status = "ok".into();
+                st.last_pushed_seq = max_seq;
+                st.batch_seq = next_batch_seq;
+                st.last_ack_at = Some(v2::now_utc());
+                st.accepted_total += ack.accepted_buckets as u64;
+                st.duplicate_total += ack.duplicate_buckets as u64;
+                st.rejected_total += ack.rejected_buckets as u64;
+                st.last_error = None;
+                st.backoff_until = None;
+            }
+            Ok(TelemetryPushOutcome::NotSupported) => {
+                st.status = "not_supported".into();
+                st.last_error = Some("Hub does not support telemetry.v1".into());
+                st.backoff_until = Some(Instant::now() + Duration::from_secs(300));
+            }
+            Ok(TelemetryPushOutcome::Rejected(code)) => {
+                st.status = "rejected".into();
+                st.last_error = Some(format!("Hub rejected telemetry batch (HTTP {code})"));
+                st.backoff_until = Some(Instant::now() + Duration::from_secs(30));
+            }
+            Err(err) => {
+                st.status = "error".into();
+                st.last_error = Some(v2::sanitize_message(&err.to_string()));
+                st.backoff_until = Some(Instant::now() + Duration::from_secs(15));
+            }
+        }
+    }
 }
 
 async fn exchange(job: Job) -> (Uuid, Result<Reply>, bool) {
@@ -547,6 +827,90 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
             serde_json::to_value(delivered)
                 .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode delivery failed"))
         }
+        Method::TelemetryCapabilities => {
+            let storage = shared.telemetry.lock().await.storage_stats();
+            Ok(serde_json::json!({
+                "schema_version": TELEMETRY_SCHEMA_VERSION,
+                "supported": true,
+                "role": "outpost",
+                "authority": "outpost_local_proxy_plane",
+                "sample_interval_secs": SAMPLE_INTERVAL_SECS,
+                "resolutions": ["raw_5s", "minute", "hour", "day"],
+                "retention": {
+                    "raw_5s_secs": ftlnav_ops::telemetry::RAW_RETENTION_SECS,
+                    "minute_secs": ftlnav_ops::telemetry::MINUTE_RETENTION_SECS,
+                    "hour_secs": ftlnav_ops::telemetry::HOUR_RETENTION_SECS,
+                    "day_secs": ftlnav_ops::telemetry::DAY_RETENTION_SECS,
+                },
+                "protocols": ["hysteria2", "vless_reality"],
+                "federation_push_enabled": true,
+                "direct_traffic_observable": false,
+                "storage": storage,
+            }))
+        }
+        Method::TelemetrySnapshot => {
+            let now_ts = federation::now();
+            let mut snap = shared
+                .telemetry
+                .lock()
+                .await
+                .snapshot(now_ts, None)
+                .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "telemetry snapshot failed"))?;
+            let push_states: Vec<PairTelemetryPushState> = shared
+                .telemetry_push
+                .lock()
+                .await
+                .values()
+                .cloned()
+                .collect();
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("role".into(), serde_json::json!("outpost"));
+                obj.insert(
+                    "authority".into(),
+                    serde_json::json!("outpost_local_proxy_plane"),
+                );
+                obj.insert("direct_traffic_observable".into(), serde_json::json!(false));
+                obj.insert(
+                    "federation_push".into(),
+                    serde_json::to_value(push_states).unwrap_or_default(),
+                );
+            }
+            Ok(snap)
+        }
+        Method::TelemetrySeries => {
+            let query: TelemetrySeriesQuery = parse_params(&request.params)?;
+            let now_ts = federation::now();
+            shared
+                .telemetry
+                .lock()
+                .await
+                .query_series(&query, now_ts, None)
+                .map_err(|_| {
+                    ErrorBody::new(ErrorCode::Unavailable, "telemetry series query failed")
+                })
+        }
+        Method::TelemetryEvents => {
+            #[derive(Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct EventsParams {
+                #[serde(default)]
+                limit: Option<usize>,
+            }
+            let params: EventsParams = parse_params(&request.params)?;
+            let limit = params.limit.unwrap_or(50).clamp(1, 200);
+            let items = shared
+                .telemetry
+                .lock()
+                .await
+                .list_events(limit)
+                .map_err(|_| {
+                    ErrorBody::new(ErrorCode::Unavailable, "telemetry events query failed")
+                })?;
+            Ok(serde_json::json!({
+                "items": items,
+                "total": items.len(),
+            }))
+        }
         Method::Status | Method::Health | Method::DiagnosticsSummary => {
             let mut value = shared
                 .app
@@ -554,12 +918,29 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                 .await
                 .v2_read_sync(request.method, &request.params)?;
             let journal = shared.coordinator.lock().await.journal_status();
+            let telem_storage = shared.telemetry.lock().await.storage_stats();
+            let push_states: Vec<PairTelemetryPushState> = shared
+                .telemetry_push
+                .lock()
+                .await
+                .values()
+                .cloned()
+                .collect();
             if let Some(obj) = value.as_object_mut() {
                 if journal.locked && obj.contains_key("health") {
                     obj.insert("health".into(), serde_json::json!("degraded"));
                 }
                 if let Ok(jv) = serde_json::to_value(journal) {
                     obj.insert("operation_journal".into(), jv);
+                }
+                if request.method == Method::DiagnosticsSummary {
+                    obj.insert(
+                        "telemetry".into(),
+                        serde_json::json!({
+                            "storage": telem_storage,
+                            "federation_push": push_states,
+                        }),
+                    );
                 }
             }
             Ok(value)
@@ -664,6 +1045,8 @@ mod v2_commit_tests {
             app: Mutex::new(app),
             coordinator: Mutex::new(v2::OperationCoordinator::open(dir)),
             commit_lock: Mutex::new(()),
+            telemetry: Mutex::new(open_telemetry_store(dir).unwrap()),
+            telemetry_push: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -950,6 +1333,135 @@ mod v2_commit_tests {
             .v2_read_sync(v2::Method::FederationPairs, &serde_json::json!({}))
             .unwrap();
         assert_eq!(pairs["total"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn outpost_v2_telemetry_reads_decoupled_from_business_revision() {
+        let (dir, ep_id, cfg, layout) = make_outpost_fixture();
+        let inst_id = cfg.instance_id.to_string();
+        let shared = make_shared(&dir, cfg, layout);
+
+        let rev_before = shared.app.lock().await.state_revision();
+        let authz_a = Uuid::new_v4().to_string();
+        let authz_b = Uuid::new_v4().to_string();
+        let now_ts = federation::now();
+        {
+            let mut store = shared.telemetry.lock().await;
+            let key_a_up = SeriesKey {
+                outpost_instance_id: inst_id.clone(),
+                endpoint_id: ep_id.to_string(),
+                protocol: "hysteria2".into(),
+                authorization_id: authz_a.clone(),
+                direction: Direction::Upload,
+                counter_epoch: 1,
+            };
+            let key_b_up = SeriesKey {
+                outpost_instance_id: inst_id.clone(),
+                endpoint_id: ep_id.to_string(),
+                protocol: "hysteria2".into(),
+                authorization_id: authz_b.clone(),
+                direction: Direction::Upload,
+                counter_epoch: 1,
+            };
+            // Baseline + delta sample.
+            store
+                .ingest_local_sample(&key_a_up, 1_000, now_ts - 5, 0)
+                .unwrap();
+            store
+                .ingest_local_sample(&key_a_up, 11_000, now_ts, 5_000)
+                .unwrap();
+            store
+                .ingest_local_sample(&key_b_up, 500, now_ts - 5, 0)
+                .unwrap();
+            store
+                .ingest_local_sample(&key_b_up, 5_500, now_ts, 5_000)
+                .unwrap();
+            store
+                .record_event(TelemetryEvent {
+                    id: "ev-test-1".into(),
+                    ts: now_ts,
+                    severity: "info".into(),
+                    category: "telemetry".into(),
+                    source: "test".into(),
+                    title: "Test event".into(),
+                    detail: None,
+                    endpoint_id: Some(ep_id.to_string()),
+                    pair_id: None,
+                })
+                .unwrap();
+
+            // Grant-scoped export for authz_a strictly excludes authz_b.
+            let mut allowed_ep = BTreeSet::new();
+            allowed_ep.insert(ep_id.to_string());
+            let mut allowed_a = BTreeSet::new();
+            allowed_a.insert(authz_a.clone());
+            let exported = store
+                .export_for_grant(&allowed_ep, &allowed_a, 0, 100)
+                .unwrap();
+            assert_eq!(exported.len(), 1);
+            assert_eq!(exported[0].authorization_id, authz_a);
+            assert_eq!(exported[0].delta_bytes, 10_000);
+        }
+
+        // Business revision is untouched by telemetry writes.
+        let rev_after = shared.app.lock().await.state_revision();
+        assert_eq!(rev_before, rev_after);
+
+        let caps = handle_v2(
+            &shared,
+            v2_req(
+                &inst_id,
+                v2::Method::TelemetryCapabilities,
+                serde_json::json!({}),
+            ),
+        )
+        .await
+        .result
+        .expect("telemetry.capabilities");
+        assert_eq!(caps["supported"], true);
+        assert_eq!(caps["role"], "outpost");
+        assert_eq!(caps["direct_traffic_observable"], false);
+
+        let snap = handle_v2(
+            &shared,
+            v2_req(
+                &inst_id,
+                v2::Method::TelemetrySnapshot,
+                serde_json::json!({}),
+            ),
+        )
+        .await
+        .result
+        .expect("telemetry.snapshot");
+        assert_eq!(snap["totals_bytes"]["1h"]["upload"], 15_000);
+
+        let series = handle_v2(
+            &shared,
+            v2_req(
+                &inst_id,
+                v2::Method::TelemetrySeries,
+                serde_json::json!({ "resolution": "raw_5s", "authorization_id": authz_a }),
+            ),
+        )
+        .await
+        .result
+        .expect("telemetry.series");
+        assert!(!series["points"].as_array().unwrap().is_empty());
+
+        let events = handle_v2(
+            &shared,
+            v2_req(
+                &inst_id,
+                v2::Method::TelemetryEvents,
+                serde_json::json!({ "limit": 10 }),
+            ),
+        )
+        .await
+        .result
+        .expect("telemetry.events");
+        assert_eq!(events["total"], 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

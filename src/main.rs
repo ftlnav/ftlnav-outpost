@@ -17,6 +17,8 @@ mod service;
 #[cfg(target_os = "linux")]
 mod store;
 #[cfg(target_os = "linux")]
+mod telemetry_collector;
+#[cfg(target_os = "linux")]
 mod terminal;
 
 #[cfg(not(target_os = "linux"))]
