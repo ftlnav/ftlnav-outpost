@@ -132,6 +132,7 @@ impl App {
             ],
             permissions: vec!["read".into(), "write".into()],
             delivery: None,
+            routing_trace: None,
         }
     }
 

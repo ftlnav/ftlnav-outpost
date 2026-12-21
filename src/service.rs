@@ -1354,7 +1354,7 @@ mod v2_commit_tests {
         let rev_before = shared.app.lock().await.state_revision();
         let authz_a = Uuid::new_v4().to_string();
         let authz_b = Uuid::new_v4().to_string();
-        let now_ts = federation::now();
+        let now_ts = (federation::now() / 60) * 60 - 30;
         {
             let mut store = shared.telemetry.lock().await;
             let key_a_up = SeriesKey {
