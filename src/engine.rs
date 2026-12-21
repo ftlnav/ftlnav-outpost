@@ -381,9 +381,19 @@ impl Slot {
                 *stats_secret = Some(secret);
                 command
                     .env("HYSTERIA_LOG_FORMAT", "json")
+                    .env("HYSTERIA_LOG_LEVEL", "debug")
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
-                    .args(["server", "--config", "core.json"]);
+                    .args([
+                        "server",
+                        "--disable-update-check",
+                        "--log-format",
+                        "json",
+                        "--log-level",
+                        "debug",
+                        "--config",
+                        "core.json",
+                    ]);
                 true
             }
             (
