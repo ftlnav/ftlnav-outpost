@@ -108,6 +108,52 @@ pub async fn query_hysteria2_stats(
     Ok(out)
 }
 
+/// Poll Hysteria2 `GET /online` on the same loopback stats listener (`authorization_id -> active connections`).
+pub async fn query_hysteria2_online(
+    http: &reqwest::Client,
+    traffic_url: &str,
+    secret: &str,
+) -> Result<Vec<(String, u64)>> {
+    let online_url = traffic_url.replace("/traffic", "/online");
+    let mut response = timeout(
+        COLLECT_TIMEOUT,
+        http.get(&online_url).header("Authorization", secret).send(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Hysteria2 online stats timeout"))?
+    .map_err(|_| anyhow::anyhow!("Hysteria2 online stats unreachable"))?;
+
+    let status = response.status();
+    ensure!(
+        status.is_success(),
+        "Hysteria2 online stats returned HTTP {}",
+        status.as_u16()
+    );
+
+    let mut body = Vec::new();
+    while let Some(chunk) = timeout(COLLECT_TIMEOUT, response.chunk())
+        .await
+        .map_err(|_| anyhow::anyhow!("Hysteria2 online stats read timeout"))?
+        .map_err(|_| anyhow::anyhow!("Hysteria2 online stats read failed"))?
+    {
+        ensure!(
+            body.len() + chunk.len() <= MAX_BODY_BYTES,
+            "Hysteria2 online stats exceeds size limit"
+        );
+        body.extend_from_slice(&chunk);
+    }
+
+    let raw: BTreeMap<String, u64> =
+        serde_json::from_slice(&body).context("invalid Hysteria2 online stats JSON")?;
+    let mut out = Vec::new();
+    for (id, count) in raw {
+        if Uuid::parse_str(&id).is_ok() && count > 0 {
+            out.push((id, count));
+        }
+    }
+    Ok(out)
+}
+
 pub async fn query_xray_stats(dir: &Path) -> Result<CounterSnapshot> {
     let socket_path: PathBuf = dir.join("api.sock");
     timeout(COLLECT_TIMEOUT, query_xray_stats_inner(&socket_path))

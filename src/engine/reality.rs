@@ -27,7 +27,7 @@ pub fn config(
     short_id: &str,
 ) -> Value {
     json!({
-        "log": {"access": "none", "loglevel": "none"},
+        "log": {"access": "stdout", "loglevel": "warning"},
         "stats": {},
         "api": {"tag": "local-api", "listen": LISTEN, "services": ["HandlerService", "StatsService"]},
         "policy": {

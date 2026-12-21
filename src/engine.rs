@@ -25,7 +25,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::config::{EndpointConfig, EngineConfig};
+use crate::live_flows::{LiveFlowHub, spawn_core_pipe_drain};
 use crate::store::{create_directory, private_write};
+use std::process::Stdio;
 
 #[derive(Clone, Debug)]
 pub struct TelemetryTarget {
@@ -44,6 +46,7 @@ pub enum TelemetrySource {
 
 pub struct EngineFleet {
     slots: BTreeMap<Uuid, Slot>,
+    live_flows: Arc<LiveFlowHub>,
 }
 
 impl EngineFleet {
@@ -51,6 +54,11 @@ impl EngineFleet {
     pub(crate) fn empty() -> Self {
         Self {
             slots: BTreeMap::new(),
+            live_flows: LiveFlowHub::new(
+                ftlnav_ops::local_admin_v2::LiveFlowMode::OnDemand,
+                300,
+                true,
+            ),
         }
     }
 
@@ -58,6 +66,7 @@ impl EngineFleet {
         root: &Path,
         endpoints: &[EndpointConfig],
         allow_reality: bool,
+        live_flows: Arc<LiveFlowHub>,
     ) -> Result<Self> {
         ensure!(
             cfg!(target_os = "linux"),
@@ -68,7 +77,12 @@ impl EngineFleet {
         let mut slots = BTreeMap::new();
         for endpoint in endpoints {
             ensure!(!slots.contains_key(&endpoint.id), "duplicate endpoint id");
-            let mut slot = Slot::new(dir.join(endpoint.id.to_string()), endpoint.clone()).await?;
+            let mut slot = Slot::new(
+                dir.join(endpoint.id.to_string()),
+                endpoint.clone(),
+                Arc::clone(&live_flows),
+            )
+            .await?;
             if allow_reality || !matches!(endpoint.core, EngineConfig::XrayReality { .. }) {
                 slot.start()
                     .await
@@ -76,7 +90,7 @@ impl EngineFleet {
             }
             slots.insert(endpoint.id, slot);
         }
-        Ok(Self { slots })
+        Ok(Self { slots, live_flows })
     }
 
     pub async fn apply(
@@ -105,7 +119,7 @@ impl EngineFleet {
         old.stop().await?;
         let dir = old.dir.clone();
         let next_epoch = old.counter_epoch;
-        let candidate = Slot::new(dir, endpoint).await;
+        let candidate = Slot::new(dir, endpoint, Arc::clone(&self.live_flows)).await;
         let mut candidate = match candidate {
             Ok(mut candidate) => {
                 candidate.counter_epoch = next_epoch;
@@ -270,6 +284,8 @@ struct Slot {
     child: Option<Child>,
     counter_epoch: u64,
     live: Live,
+    live_flows: Arc<LiveFlowHub>,
+    pipe_tasks: Vec<JoinHandle<()>>,
 }
 
 enum Live {
@@ -294,7 +310,11 @@ fn reserve_loopback_port() -> Result<u16> {
 }
 
 impl Slot {
-    async fn new(dir: PathBuf, endpoint: EndpointConfig) -> Result<Self> {
+    async fn new(
+        dir: PathBuf,
+        endpoint: EndpointConfig,
+        live_flows: Arc<LiveFlowHub>,
+    ) -> Result<Self> {
         create_directory(&dir)?;
         let dir = dir
             .canonicalize()
@@ -313,6 +333,8 @@ impl Slot {
             child: None,
             counter_epoch: 0,
             live,
+            live_flows,
+            pipe_tasks: Vec::new(),
         })
     }
 
@@ -357,7 +379,11 @@ impl Slot {
                 private_write(&self.dir, "core.json", &serde_json::to_vec(&data)?)?;
                 *stats_url = Some(format!("http://127.0.0.1:{stats_port}/traffic"));
                 *stats_secret = Some(secret);
-                command.args(["server", "--config", "core.json"]);
+                command
+                    .env("HYSTERIA_LOG_FORMAT", "json")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .args(["server", "--config", "core.json"]);
                 true
             }
             (
@@ -378,14 +404,38 @@ impl Slot {
                 let mut check = process::command(executable, Some(&self.dir));
                 check.args(["run", "-test", "-config", "core.json"]);
                 process::checked_output(check, None, "Xray config validation").await?;
-                command.args(["run", "-config", "core.json"]);
+                command.stdout(Stdio::piped()).stderr(Stdio::piped()).args([
+                    "run",
+                    "-config",
+                    "core.json",
+                ]);
                 users.clear();
                 false
             }
             _ => bail!("wrong engine bound to endpoint"),
         };
 
+        for task in self.pipe_tasks.drain(..) {
+            task.abort();
+        }
         let mut child = command.spawn().context("spawn owned proxy core")?;
+        let proto = if udp { "hysteria2" } else { "vless_reality" };
+        if let Some(stdout) = child.stdout.take() {
+            self.pipe_tasks.push(spawn_core_pipe_drain(
+                stdout,
+                Arc::clone(&self.live_flows),
+                self.endpoint.id,
+                proto,
+            ));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            self.pipe_tasks.push(spawn_core_pipe_drain(
+                stderr,
+                Arc::clone(&self.live_flows),
+                self.endpoint.id,
+                proto,
+            ));
+        }
         let startup = async {
             process::wait_until_listening(&mut child, bind.port(), udp).await?;
             if !udp {
@@ -445,6 +495,9 @@ impl Slot {
             }
             Live::Hysteria { auth, .. } => auth.update(&[]),
         };
+        for task in self.pipe_tasks.drain(..) {
+            task.abort();
+        }
         if let Some(child) = &mut self.child {
             process::terminate(child).await?;
             self.child.take();
