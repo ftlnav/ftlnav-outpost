@@ -16,8 +16,8 @@ base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
-ftlnav-ops = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "be49f94b10b4e1525ada2aca53e325653ca25dc7" }
-ftlnav-spec = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "be49f94b10b4e1525ada2aca53e325653ca25dc7" }
+ftlnav-ops = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "71627d460672787e0ee4d611fbb9589e5b0926c2" }
+ftlnav-spec = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "71627d460672787e0ee4d611fbb9589e5b0926c2" }
 getrandom = "0.3"
 h2 = "0.4"
 hex = "0.4"
@@ -31,7 +31,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
-terminal-ui-cliclack = { git = "https://github.com/JerrySkywalker/terminal-ui-contract", rev = "4cfb98f9048e9e9d3bb926370074c7a6d8a179df" }
+terminal-ui-cliclack = { git = "https://github.com/JerrySkywalker/terminal-ui-contract", rev = "61fc564fd4dda3974132a0370df7a902460d7434" }
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
