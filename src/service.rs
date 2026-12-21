@@ -78,6 +78,7 @@ struct Shared {
     commit_lock: Mutex<()>,
     telemetry: Mutex<TelemetryStore>,
     telemetry_push: Mutex<BTreeMap<Uuid, PairTelemetryPushState>>,
+    live_flows: Arc<crate::live_flows::LiveFlowHub>,
 }
 
 fn telemetry_max_storage_bytes() -> u64 {
@@ -108,7 +109,12 @@ pub async fn run(layout: &ftlnav_ops::instance::Layout) -> Result<()> {
     let socket = root.join("admin.sock");
     let listener = local_listener(&socket)?;
     let _socket = SocketCleanup(socket);
-    let app = App::start(root, config).await?;
+    let live_flows = crate::live_flows::LiveFlowHub::new(
+        config.live_flow_mode,
+        config.live_flow_grace_secs,
+        config.live_flow_clear_on_idle,
+    );
+    let app = App::start(root, config, Arc::clone(&live_flows)).await?;
     let sync_secs = app.sync_secs();
     let telemetry_store = open_telemetry_store(root)?;
     let shared = Arc::new(Shared {
@@ -118,6 +124,7 @@ pub async fn run(layout: &ftlnav_ops::instance::Layout) -> Result<()> {
         commit_lock: Mutex::new(()),
         telemetry: Mutex::new(telemetry_store),
         telemetry_push: Mutex::new(BTreeMap::new()),
+        live_flows,
     });
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let telemetry_task = tokio::spawn(telemetry_loop(shared.clone(), stop_rx));
@@ -145,6 +152,7 @@ pub async fn run(layout: &ftlnav_ops::instance::Layout) -> Result<()> {
                 }
             }
             _ = ticker.tick() => {
+                shared.live_flows.expire_if_needed();
                 let mut instance = shared.app.lock().await;
                 instance.reconcile().await;
                 for id in instance.pair_ids() {
@@ -216,6 +224,15 @@ async fn telemetry_loop(shared: Arc<Shared>, mut stop_rx: tokio::sync::watch::Re
                 let mut results = Vec::with_capacity(targets.len());
                 for target in targets {
                     let res = telemetry_collector::poll_target(&http_client, &target).await;
+                    if target.alive
+                        && let crate::engine::TelemetrySource::Hysteria2 { url, secret } = &target.source
+                        && let Ok(online) =
+                            telemetry_collector::query_hysteria2_online(&http_client, url, secret).await
+                    {
+                        shared
+                            .live_flows
+                            .update_online(&target.endpoint_id.to_string(), target.protocol, online);
+                    }
                     results.push((target, res));
                 }
 
@@ -920,6 +937,51 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                 "total": items.len(),
             }))
         }
+        Method::TelemetryLiveFlows => {
+            let query: v2::LiveFlowQueryParams = parse_params(&request.params)?;
+            let snap = shared.live_flows.snapshot(&query);
+            serde_json::to_value(snap)
+                .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode live flows failed"))
+        }
+        Method::TelemetryLiveFlowsTouchLease => {
+            let params: v2::LiveFlowTouchLeaseParams = parse_params(&request.params)?;
+            let snap = shared.live_flows.touch_lease(params.ttl_secs);
+            serde_json::to_value(snap)
+                .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode live flows failed"))
+        }
+        Method::TelemetryLiveFlowsStopLease => {
+            let params: v2::LiveFlowStopLeaseParams = parse_params(&request.params)?;
+            let snap = shared.live_flows.stop_lease(params.clear.unwrap_or(false));
+            serde_json::to_value(snap)
+                .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode live flows failed"))
+        }
+        Method::TelemetryLiveFlowsClear => {
+            let snap = shared.live_flows.clear();
+            serde_json::to_value(snap)
+                .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode live flows failed"))
+        }
+        Method::TelemetryLiveFlowsConfigure => {
+            let params: v2::LiveFlowConfigureParams = parse_params(&request.params)?;
+            shared
+                .app
+                .lock()
+                .await
+                .update_live_flow_config(
+                    shared.layout.state.as_path(),
+                    params.mode,
+                    params.grace_secs,
+                    params.clear_on_idle,
+                )
+                .map_err(|e| {
+                    ErrorBody::new(ErrorCode::Unavailable, v2::sanitize_message(&e.to_string()))
+                })?;
+            let snap =
+                shared
+                    .live_flows
+                    .configure(params.mode, params.grace_secs, params.clear_on_idle);
+            serde_json::to_value(snap)
+                .map_err(|_| ErrorBody::new(ErrorCode::Unavailable, "encode live flows failed"))
+        }
         Method::Status | Method::Health | Method::DiagnosticsSummary => {
             let mut value = shared
                 .app
@@ -1037,6 +1099,9 @@ mod v2_commit_tests {
             sync_secs: 5,
             lease_max_secs: 600,
             beacon: None,
+            live_flow_mode: v2::LiveFlowMode::OnDemand,
+            live_flow_grace_secs: 300,
+            live_flow_clear_on_idle: true,
         };
         let layout = Layout::resolve(
             ftlnav_ops::instance::Product::Outpost,
@@ -1048,6 +1113,11 @@ mod v2_commit_tests {
     }
 
     fn make_shared(dir: &Path, config: Config, layout: Layout) -> Arc<Shared> {
+        let live_flows = crate::live_flows::LiveFlowHub::new(
+            config.live_flow_mode,
+            config.live_flow_grace_secs,
+            config.live_flow_clear_on_idle,
+        );
         let app = App::open_for_v2_test(dir, config);
         Arc::new(Shared {
             layout,
@@ -1056,6 +1126,7 @@ mod v2_commit_tests {
             commit_lock: Mutex::new(()),
             telemetry: Mutex::new(open_telemetry_store(dir).unwrap()),
             telemetry_push: Mutex::new(BTreeMap::new()),
+            live_flows,
         })
     }
 

@@ -13,6 +13,7 @@ use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::operations::Protocol;
+use ftlnav_ops::local_admin_v2::{DEFAULT_LIVE_FLOW_GRACE_SECS, LiveFlowMode};
 use ftlnav_spec::{ClientParameters, Endpoint, EndpointHealth, Secret};
 
 pub(crate) const DEFAULT_BIND: &str = "127.0.0.1:18443";
@@ -90,6 +91,14 @@ pub struct InitArgs {
     pub lease_max_secs: Option<u64>,
 }
 
+fn default_live_flow_grace_secs() -> u64 {
+    DEFAULT_LIVE_FLOW_GRACE_SECS
+}
+
+fn default_live_flow_clear_on_idle() -> bool {
+    true
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Config {
     pub instance_id: Uuid,
@@ -99,6 +108,12 @@ pub struct Config {
     pub lease_max_secs: u64,
     #[serde(default)]
     pub beacon: Option<BeaconConfig>,
+    #[serde(default)]
+    pub live_flow_mode: LiveFlowMode,
+    #[serde(default = "default_live_flow_grace_secs")]
+    pub live_flow_grace_secs: u64,
+    #[serde(default = "default_live_flow_clear_on_idle")]
+    pub live_flow_clear_on_idle: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -354,6 +369,9 @@ pub fn build(input: InitArgs) -> Result<Config> {
         sync_secs,
         lease_max_secs,
         beacon,
+        live_flow_mode: LiveFlowMode::default(),
+        live_flow_grace_secs: DEFAULT_LIVE_FLOW_GRACE_SECS,
+        live_flow_clear_on_idle: true,
     })
 }
 

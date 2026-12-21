@@ -80,7 +80,11 @@ pub struct Job {
 }
 
 impl App {
-    pub async fn start(root: &Path, config: Config) -> Result<Self> {
+    pub async fn start(
+        root: &Path,
+        config: Config,
+        live_flows: std::sync::Arc<crate::live_flows::LiveFlowHub>,
+    ) -> Result<Self> {
         let (mut store, mut state, fresh): (_, State, _) = Database::open(root)?;
         let journal = root.join("revoked-pairs.json");
         if journal.exists() {
@@ -127,6 +131,7 @@ impl App {
             root,
             &config.endpoints,
             config.beacon.is_none() || beacon.is_some(),
+            live_flows,
         )
         .await?;
         let mut app = Self {
@@ -141,6 +146,25 @@ impl App {
         };
         app.reconcile().await;
         Ok(app)
+    }
+
+    pub(crate) fn update_live_flow_config(
+        &mut self,
+        root: &Path,
+        mode: ftlnav_ops::local_admin_v2::LiveFlowMode,
+        grace_secs: Option<u64>,
+        clear_on_idle: Option<bool>,
+    ) -> Result<()> {
+        self.config.live_flow_mode = mode;
+        if let Some(secs) = grace_secs {
+            self.config.live_flow_grace_secs = crate::live_flows::clamp_grace_secs(secs);
+        }
+        if let Some(clear) = clear_on_idle {
+            self.config.live_flow_clear_on_idle = clear;
+        }
+        let bytes = serde_json::to_vec_pretty(&self.config)?;
+        store::private_write(root, "instance.json", &bytes)?;
+        Ok(())
     }
 
     pub fn telemetry_collection_context(

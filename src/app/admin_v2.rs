@@ -120,6 +120,11 @@ impl App {
                 Method::TelemetrySnapshot,
                 Method::TelemetrySeries,
                 Method::TelemetryEvents,
+                Method::TelemetryLiveFlows,
+                Method::TelemetryLiveFlowsTouchLease,
+                Method::TelemetryLiveFlowsStopLease,
+                Method::TelemetryLiveFlowsClear,
+                Method::TelemetryLiveFlowsConfigure,
             ],
             write_actions: Action::outpost_supported().to_vec(),
             controlled_cli_only: vec![
@@ -133,6 +138,8 @@ impl App {
             permissions: vec!["read".into(), "write".into()],
             delivery: None,
             routing_trace: None,
+            live_flows: Some(crate::live_flows::LiveFlowHub::capabilities()),
+            client_routing: None,
         }
     }
 
@@ -904,6 +911,9 @@ mod tests {
             sync_secs: 5,
             lease_max_secs: 600,
             beacon: None,
+            live_flow_mode: ftlnav_ops::local_admin_v2::LiveFlowMode::OnDemand,
+            live_flow_grace_secs: 300,
+            live_flow_clear_on_idle: true,
         };
         let (store, state, _): (_, crate::federation::State, _) = Database::open(&dir).unwrap();
         let app = App {
