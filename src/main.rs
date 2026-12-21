@@ -107,6 +107,8 @@ mod cli {
         },
         /// View or set the terminal language.
         Language { lang: Option<String> },
+        /// View or set the terminal side rail mode (on, off, outer-only, inner-only).
+        Rail { mode: Option<String> },
         /// Manage and verify upstream core versions.
         Core {
             #[command(subcommand)]
@@ -234,6 +236,7 @@ mod cli {
                 Some(
                     Action::Config { .. }
                         | Action::Language { .. }
+                        | Action::Rail { .. }
                         | Action::Init { yes: true, .. }
                         | Action::Serve
                 )
@@ -321,6 +324,9 @@ mod cli {
         if let Action::Language { lang } = &action {
             return ftlnav_ops::terminal::change_language(lang.as_deref(), can_prompt);
         }
+        if let Action::Rail { mode } = &action {
+            return ftlnav_ops::terminal::change_rail(mode.as_deref(), can_prompt);
+        }
         let instance = if matches!(&action, Action::Init { yes: false, .. })
             && can_prompt
             && options.instance.is_none()
@@ -341,7 +347,9 @@ mod cli {
             } => layout
                 .profiles(profile)?
                 .inspect(&inputs, &init_defaults())?,
-            Action::Language { .. } => unreachable!("handled before resolving the instance"),
+            Action::Language { .. } | Action::Rail { .. } => {
+                unreachable!("handled before resolving the instance")
+            }
             Action::Init {
                 inputs,
                 yes,
