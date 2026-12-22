@@ -27,10 +27,10 @@ enum MmdbValue {
     Double(f64),
     Float(f32),
     Uint(u64),
-    Int(i64),
-    Bool(bool),
+    Int,
+    Bool,
     Map(HashMap<String, MmdbValue>),
-    Array(Vec<MmdbValue>),
+    Array,
     Bytes,
 }
 
@@ -193,12 +193,7 @@ fn decode_uint(data: &[u8], pos: usize, len: usize) -> Option<(u64, usize)> {
     Some((acc, pos + len))
 }
 
-fn decode_value(
-    data: &[u8],
-    pos: usize,
-    base: usize,
-    depth: u8,
-) -> Option<(MmdbValue, usize)> {
+fn decode_value(data: &[u8], pos: usize, base: usize, depth: u8) -> Option<(MmdbValue, usize)> {
     if depth > 16 || pos >= data.len() {
         return None;
     }
@@ -225,7 +220,10 @@ fn decode_value(
                 let b0 = *data.get(next)? as usize;
                 let b1 = *data.get(next + 1)? as usize;
                 let b2 = *data.get(next + 2)? as usize;
-                (((low3 << 24) | (b0 << 16) | (b1 << 8) | b2) + 526_336, next + 3)
+                (
+                    ((low3 << 24) | (b0 << 16) | (b1 << 8) | b2) + 526_336,
+                    next + 3,
+                )
             }
             _ => {
                 let b0 = *data.get(next)? as usize;
@@ -282,20 +280,18 @@ fn decode_value(
         }
         8 => {
             // Int32
-            let (u, after) = decode_uint(data, cur, size)?;
-            Some((MmdbValue::Int(u as i32 as i64), after))
+            let (_, after) = decode_uint(data, cur, size)?;
+            Some((MmdbValue::Int, after))
         }
         11 => {
             // Array
-            let mut arr = Vec::with_capacity(size.min(64));
             for _ in 0..size {
-                let (v, after_v) = decode_value(data, cur, base, depth + 1)?;
+                let (_, after_v) = decode_value(data, cur, base, depth + 1)?;
                 cur = after_v;
-                arr.push(v);
             }
-            Some((MmdbValue::Array(arr), cur))
+            Some((MmdbValue::Array, cur))
         }
-        14 => Some((MmdbValue::Bool(size != 0), cur)),
+        14 => Some((MmdbValue::Bool, cur)),
         15 => {
             // Float (IEEE 754 f32)
             if size != 4 || cur + 4 > data.len() {
@@ -327,7 +323,10 @@ fn extract_geo_from_mmdb(val: &MmdbValue) -> Option<LiveFlowTargetGeo> {
     let MmdbValue::Map(root) = val else {
         return None;
     };
-    let country_map = match root.get("country").or_else(|| root.get("registered_country")) {
+    let country_map = match root
+        .get("country")
+        .or_else(|| root.get("registered_country"))
+    {
         Some(MmdbValue::Map(m)) => Some(m),
         _ => None,
     };
@@ -351,13 +350,19 @@ fn extract_geo_from_mmdb(val: &MmdbValue) -> Option<LiveFlowTargetGeo> {
     };
 
     let (lat, lon) = match root.get("location") {
-        Some(MmdbValue::Map(loc)) => match (get_map_f64(loc, "latitude"), get_map_f64(loc, "longitude")) {
-            (Some(la), Some(lo)) if (-90.0..=90.0).contains(&la) && (-180.0..=180.0).contains(&lo) => (la, lo),
-            _ => {
-                let (_, la, lo) = country_centroid(&country_code)?;
-                (la, lo)
+        Some(MmdbValue::Map(loc)) => {
+            match (get_map_f64(loc, "latitude"), get_map_f64(loc, "longitude")) {
+                (Some(la), Some(lo))
+                    if (-90.0..=90.0).contains(&la) && (-180.0..=180.0).contains(&lo) =>
+                {
+                    (la, lo)
+                }
+                _ => {
+                    let (_, la, lo) = country_centroid(&country_code)?;
+                    (la, lo)
+                }
             }
-        },
+        }
         _ => {
             let (_, la, lo) = country_centroid(&country_code)?;
             (la, lo)
@@ -424,11 +429,20 @@ fn builtin_prefix_lookup(ip: IpAddr) -> Option<LiveFlowTargetGeo> {
     let o = v4.octets();
     let hit: Option<(&str, &str, Option<&str>, f64, f64)> = match o {
         // Cloudflare / Anycast US West / Global Edge
-        [1, 1, 1, _] | [1, 0, 0, _] | [104, 16..=31, _, _] | [172, 64..=71, _, _] => {
-            Some(("US", "United States", Some("San Francisco (Edge)"), 37.77, -122.42))
-        }
+        [1, 1, 1, _] | [1, 0, 0, _] | [104, 16..=31, _, _] | [172, 64..=71, _, _] => Some((
+            "US",
+            "United States",
+            Some("San Francisco (Edge)"),
+            37.77,
+            -122.42,
+        )),
         // Google / YouTube / GCP
-        [8, 8, 8, _] | [8, 8, 4, _] | [142, 250..=251, _, _] | [172, 217, _, _] | [216, 58, _, _] | [34..=35, _, _, _] => {
+        [8, 8, 8, _]
+        | [8, 8, 4, _]
+        | [142, 250..=251, _, _]
+        | [172, 217, _, _]
+        | [216, 58, _, _]
+        | [34..=35, _, _, _] => {
             Some(("US", "United States", Some("Mountain View"), 37.39, -122.08))
         }
         // GitHub / Microsoft / OpenAI / Azure
@@ -436,9 +450,12 @@ fn builtin_prefix_lookup(ip: IpAddr) -> Option<LiveFlowTargetGeo> {
             Some(("US", "United States", Some("Seattle / US"), 47.61, -122.33))
         }
         // AWS US / Fastly / Akamai
-        [151, 101, _, _] | [199, 232, _, _] | [23, _, _, _] | [3, _, _, _] | [18, _, _, _] | [54, _, _, _] => {
-            Some(("US", "United States", Some("US Cloud"), 39.04, -77.49))
-        }
+        [151, 101, _, _]
+        | [199, 232, _, _]
+        | [23, _, _, _]
+        | [3, _, _, _]
+        | [18, _, _, _]
+        | [54, _, _, _] => Some(("US", "United States", Some("US Cloud"), 39.04, -77.49)),
         // Japan / APNIC East Asia blocks
         [133, _, _, _] | [210, 128..=191, _, _] | [126, _, _, _] | [153, 120..=255, _, _] => {
             Some(("JP", "Japan", Some("Tokyo"), 35.68, 139.69))
@@ -457,9 +474,12 @@ fn builtin_prefix_lookup(ip: IpAddr) -> Option<LiveFlowTargetGeo> {
         }
         [193..=194, _, _, _] => Some(("GB", "United Kingdom", Some("London"), 51.51, -0.13)),
         // General US/ARIN public ranges
-        [44..=45, _, _, _] | [64..=76, _, _, _] | [96..=99, _, _, _] | [104..=108, _, _, _] | [192, 220, _, _] | [198, 104, _, _] => {
-            Some(("US", "United States", Some("Los Angeles"), 34.05, -118.24))
-        }
+        [44..=45, _, _, _]
+        | [64..=76, _, _, _]
+        | [96..=99, _, _, _]
+        | [104..=108, _, _, _]
+        | [192, 220, _, _]
+        | [198, 104, _, _] => Some(("US", "United States", Some("Los Angeles"), 34.05, -118.24)),
         _ => None,
     };
     hit.map(|(cc, cname, city, lat, lon)| LiveFlowTargetGeo {
@@ -474,7 +494,6 @@ fn builtin_prefix_lookup(ip: IpAddr) -> Option<LiveFlowTargetGeo> {
 
 pub struct GeoIpResolver {
     mmdb: Option<MmdbReader>,
-    mmdb_path: Option<PathBuf>,
     domain_cache: Mutex<HashMap<String, Option<LiveFlowTargetGeo>>>,
 }
 
@@ -490,29 +509,22 @@ impl GeoIpResolver {
         candidates.push(PathBuf::from("/usr/share/GeoIP/GeoLite2-Country.mmdb"));
 
         let mut loaded = None;
-        let mut loaded_path = None;
         for cand in candidates {
             if let Ok(bytes) = std::fs::read(&cand)
                 && let Some(reader) = MmdbReader::from_bytes(bytes)
             {
                 loaded = Some(reader);
-                loaded_path = Some(cand);
                 break;
             }
         }
         Arc::new(Self {
             mmdb: loaded,
-            mmdb_path: loaded_path,
             domain_cache: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn mmdb_loaded(&self) -> bool {
         self.mmdb.is_some()
-    }
-
-    pub fn mmdb_path(&self) -> Option<&Path> {
-        self.mmdb_path.as_deref()
     }
 
     pub fn clear_cache(&self) {
@@ -651,7 +663,11 @@ mod tests {
         assert!((geo.lat - 35.68).abs() < 0.01);
         assert_eq!(geo.source, "mmdb");
 
-        assert!(reader.lookup(IpAddr::V4(Ipv4Addr::new(129, 0, 0, 1))).is_none());
+        assert!(
+            reader
+                .lookup(IpAddr::V4(Ipv4Addr::new(129, 0, 0, 1)))
+                .is_none()
+        );
     }
 
     #[test]
