@@ -138,8 +138,9 @@ impl App {
             permissions: vec!["read".into(), "write".into()],
             delivery: None,
             routing_trace: None,
-            live_flows: Some(crate::live_flows::LiveFlowHub::capabilities()),
+            live_flows: Some(self.live_flows.capabilities_with_geo()),
             client_routing: None,
+            geo_location: self.config.geo_location.clone(),
         }
     }
 
@@ -914,6 +915,8 @@ mod tests {
             live_flow_mode: ftlnav_ops::local_admin_v2::LiveFlowMode::OnDemand,
             live_flow_grace_secs: 300,
             live_flow_clear_on_idle: true,
+            geo_location: None,
+            geoip_mmdb_path: None,
         };
         let (store, state, _): (_, crate::federation::State, _) = Database::open(&dir).unwrap();
         let app = App {
