@@ -217,6 +217,9 @@ impl LiveFlowHub {
         let mut g = self.inner.lock().expect("live flow mutex poisoned");
         g.events.clear();
         g.total_bytes = 0;
+        if let Some(geo) = &self.geoip {
+            geo.clear_cache();
+        }
         self.build_snapshot(&g, &LiveFlowQueryParams::default())
     }
 
