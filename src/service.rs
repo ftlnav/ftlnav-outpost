@@ -109,10 +109,12 @@ pub async fn run(layout: &ftlnav_ops::instance::Layout) -> Result<()> {
     let socket = root.join("admin.sock");
     let listener = local_listener(&socket)?;
     let _socket = SocketCleanup(socket);
-    let live_flows = crate::live_flows::LiveFlowHub::new(
+    let geoip = crate::geoip::GeoIpResolver::open(root, config.geoip_mmdb_path.as_deref());
+    let live_flows = crate::live_flows::LiveFlowHub::with_geoip(
         config.live_flow_mode,
         config.live_flow_grace_secs,
         config.live_flow_clear_on_idle,
+        geoip,
     );
     let app = App::start(root, config, Arc::clone(&live_flows)).await?;
     let sync_secs = app.sync_secs();
@@ -1102,6 +1104,8 @@ mod v2_commit_tests {
             live_flow_mode: v2::LiveFlowMode::OnDemand,
             live_flow_grace_secs: 300,
             live_flow_clear_on_idle: true,
+            geo_location: None,
+            geoip_mmdb_path: None,
         };
         let layout = Layout::resolve(
             ftlnav_ops::instance::Product::Outpost,

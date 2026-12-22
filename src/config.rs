@@ -13,7 +13,7 @@ use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::operations::Protocol;
-use ftlnav_ops::local_admin_v2::{DEFAULT_LIVE_FLOW_GRACE_SECS, LiveFlowMode};
+use ftlnav_ops::local_admin_v2::{DEFAULT_LIVE_FLOW_GRACE_SECS, GeoPoint, LiveFlowMode};
 use ftlnav_spec::{ClientParameters, Endpoint, EndpointHealth, Secret};
 
 pub(crate) const DEFAULT_BIND: &str = "127.0.0.1:18443";
@@ -114,6 +114,10 @@ pub struct Config {
     pub live_flow_grace_secs: u64,
     #[serde(default = "default_live_flow_clear_on_idle")]
     pub live_flow_clear_on_idle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_location: Option<GeoPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoip_mmdb_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -372,6 +376,8 @@ pub fn build(input: InitArgs) -> Result<Config> {
         live_flow_mode: LiveFlowMode::default(),
         live_flow_grace_secs: DEFAULT_LIVE_FLOW_GRACE_SECS,
         live_flow_clear_on_idle: true,
+        geo_location: None,
+        geoip_mmdb_path: None,
     })
 }
 

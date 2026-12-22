@@ -64,14 +64,34 @@ struct Inner {
 
 pub struct LiveFlowHub {
     capturing: AtomicBool,
+    geoip: Option<Arc<crate::geoip::GeoIpResolver>>,
     inner: Mutex<Inner>,
 }
 
 impl LiveFlowHub {
     pub fn new(mode: LiveFlowMode, grace_secs: u64, clear_on_idle: bool) -> Arc<Self> {
+        Self::create(mode, grace_secs, clear_on_idle, None)
+    }
+
+    pub fn with_geoip(
+        mode: LiveFlowMode,
+        grace_secs: u64,
+        clear_on_idle: bool,
+        geoip: Arc<crate::geoip::GeoIpResolver>,
+    ) -> Arc<Self> {
+        Self::create(mode, grace_secs, clear_on_idle, Some(geoip))
+    }
+
+    fn create(
+        mode: LiveFlowMode,
+        grace_secs: u64,
+        clear_on_idle: bool,
+        geoip: Option<Arc<crate::geoip::GeoIpResolver>>,
+    ) -> Arc<Self> {
         let capturing = matches!(mode, LiveFlowMode::AlwaysOn);
         Arc::new(Self {
             capturing: AtomicBool::new(capturing),
+            geoip,
             inner: Mutex::new(Inner {
                 mode,
                 grace_secs: clamp_grace_secs(grace_secs),
@@ -89,6 +109,16 @@ impl LiveFlowHub {
         })
     }
 
+    pub fn geoip(&self) -> Option<&Arc<crate::geoip::GeoIpResolver>> {
+        self.geoip.as_ref()
+    }
+
+    pub fn capabilities_with_geo(&self) -> LiveFlowCapabilities {
+        let mut caps = Self::capabilities();
+        caps.geoip_mmdb_loaded = self.geoip.as_ref().is_some_and(|g| g.mmdb_loaded());
+        caps
+    }
+
     pub fn capabilities() -> LiveFlowCapabilities {
         LiveFlowCapabilities {
             api_version: 1,
@@ -102,6 +132,7 @@ impl LiveFlowHub {
             protocols: vec!["hysteria2".into(), "vless_reality".into()],
             in_memory_only: true,
             includes_direct_traffic: false,
+            geoip_mmdb_loaded: false,
         }
     }
 
@@ -377,7 +408,10 @@ where
                 "vless_reality" => parse_xray_line(&line, &ep),
                 _ => None,
             };
-            if let Some(ev) = parsed {
+            if let Some(mut ev) = parsed {
+                if let Some(geo) = hub.geoip() {
+                    ev.target_geo = geo.resolve_target(&ev.target_host, ev.target_port).await;
+                }
                 hub.record(ev);
             }
         }
@@ -454,6 +488,7 @@ pub fn parse_hysteria_line(line: &str, endpoint_id: &str) -> Option<LiveFlowEven
             authorization_id: auth_id,
             status: status.into(),
             detail: err_text.map(sanitize_message),
+            target_geo: None,
         });
     }
 
@@ -483,6 +518,7 @@ pub fn parse_hysteria_line(line: &str, endpoint_id: &str) -> Option<LiveFlowEven
                 "accepted".into()
             },
             detail: None,
+            target_geo: None,
         });
     }
     None
@@ -528,6 +564,7 @@ pub fn parse_xray_line(line: &str, endpoint_id: &str) -> Option<LiveFlowEvent> {
         authorization_id: auth_id,
         status: status.into(),
         detail: None,
+        target_geo: None,
     })
 }
 
@@ -577,6 +614,7 @@ mod tests {
             authorization_id: None,
             status: "accepted".into(),
             detail: None,
+            target_geo: None,
         });
         assert_eq!(
             hub.snapshot(&LiveFlowQueryParams::default())
@@ -599,6 +637,7 @@ mod tests {
                 authorization_id: None,
                 status: "accepted".into(),
                 detail: None,
+                target_geo: None,
             });
         }
         let s2 = hub.snapshot(&LiveFlowQueryParams::default());
