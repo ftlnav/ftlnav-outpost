@@ -93,6 +93,10 @@ impl EngineFleet {
         Ok(Self { slots, live_flows })
     }
 
+    pub fn live_flow_capabilities(&self) -> ftlnav_ops::local_admin_v2::LiveFlowCapabilities {
+        self.live_flows.capabilities_with_geo()
+    }
+
     pub async fn apply(
         &mut self,
         endpoint_id: Uuid,

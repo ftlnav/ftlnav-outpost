@@ -138,7 +138,7 @@ impl App {
             permissions: vec!["read".into(), "write".into()],
             delivery: None,
             routing_trace: None,
-            live_flows: Some(self.live_flows.capabilities_with_geo()),
+            live_flows: Some(self.engines.live_flow_capabilities()),
             client_routing: None,
             geo_location: self.config.geo_location.clone(),
         }
