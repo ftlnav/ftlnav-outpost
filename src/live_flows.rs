@@ -69,6 +69,7 @@ pub struct LiveFlowHub {
 }
 
 impl LiveFlowHub {
+    #[cfg(test)]
     pub fn new(mode: LiveFlowMode, grace_secs: u64, clear_on_idle: bool) -> Arc<Self> {
         Self::create(mode, grace_secs, clear_on_idle, None)
     }
