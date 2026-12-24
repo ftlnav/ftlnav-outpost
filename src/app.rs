@@ -191,6 +191,29 @@ impl App {
         (self.config.instance_id.to_string(), targets, active_authz)
     }
 
+    #[allow(clippy::type_complexity)]
+    pub fn endpoint_geo_context(
+        &self,
+    ) -> (
+        Vec<(u16, String, &'static str)>,
+        Option<(String, u16)>,
+        Option<ftlnav_ops::local_admin_v2::GeoPoint>,
+    ) {
+        let mut bind_ports = Vec::with_capacity(self.config.endpoints.len());
+        let mut first_adv: Option<(String, u16)> = None;
+        for ep in &self.config.endpoints {
+            let proto = match ep.core {
+                EngineConfig::Hysteria2 { .. } => "hysteria2",
+                EngineConfig::XrayReality { .. } => "vless_reality",
+            };
+            bind_ports.push((ep.bind.port(), ep.id.to_string(), proto));
+            if first_adv.is_none() && !ep.advertise_host.trim().is_empty() {
+                first_adv = Some((ep.advertise_host.clone(), ep.advertise_port));
+            }
+        }
+        (bind_ports, first_adv, self.config.geo_location.clone())
+    }
+
     pub fn telemetry_push_jobs(&self, now_ts: i64) -> Vec<TelemetryPushJob> {
         let outpost_instance_id = self.config.instance_id.to_string();
         let tombstone_secs = ftlnav_ops::telemetry::TOMBSTONE_WINDOW_SECS;
