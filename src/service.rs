@@ -69,6 +69,8 @@ struct PairTelemetryPushState {
     backoff_until: Option<Instant>,
     #[serde(skip)]
     batch_seq: u64,
+    #[serde(skip)]
+    last_geo_fingerprint: String,
 }
 
 struct Shared {
@@ -79,6 +81,7 @@ struct Shared {
     telemetry: Mutex<TelemetryStore>,
     telemetry_push: Mutex<BTreeMap<Uuid, PairTelemetryPushState>>,
     live_flows: Arc<crate::live_flows::LiveFlowHub>,
+    outpost_geo: Mutex<Option<crate::geoip::ResolvedGeoInfo>>,
 }
 
 fn telemetry_max_storage_bytes() -> u64 {
@@ -127,6 +130,7 @@ pub async fn run(layout: &ftlnav_ops::instance::Layout) -> Result<()> {
         telemetry: Mutex::new(telemetry_store),
         telemetry_push: Mutex::new(BTreeMap::new()),
         live_flows,
+        outpost_geo: Mutex::new(None),
     });
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let telemetry_task = tokio::spawn(telemetry_loop(shared.clone(), stop_rx));
@@ -217,10 +221,39 @@ async fn telemetry_loop(shared: Arc<Shared>, mut stop_rx: tokio::sync::watch::Re
             _ = sample_tick.tick() => {
                 let now_ts = federation::now();
                 let mono_ms = start_mono.elapsed().as_millis() as u64;
-                let (outpost_id, targets, active_authz) = {
+                let (outpost_id, targets, active_authz, bind_ports, adv_host, cfg_geo) = {
                     let mut app = shared.app.lock().await;
-                    app.telemetry_collection_context()
+                    let (oid, tgts, authz) = app.telemetry_collection_context();
+                    let (ports, adv, cgeo) = app.endpoint_geo_context();
+                    (oid, tgts, authz, ports, adv, cgeo)
                 };
+
+                shared
+                    .live_flows
+                    .scan_proc_net_established_peers(&bind_ports, now_ts);
+
+                if shared.outpost_geo.lock().await.is_none() {
+                    let resolved = if let Some(gp) = cfg_geo {
+                        let cc = gp.country_code.clone().unwrap_or_else(|| "US".into());
+                        let tz = crate::geoip::infer_iana_timezone(&cc, gp.lon);
+                        Some(crate::geoip::ResolvedGeoInfo {
+                            country_code: cc.clone(),
+                            country_name: cc,
+                            city: Some(gp.label),
+                            lat: gp.lat,
+                            lon: gp.lon,
+                            time_zone: tz,
+                            source: "config".into(),
+                        })
+                    } else if let (Some(geo), Some((host, port))) = (shared.live_flows.geoip(), adv_host) {
+                        geo.resolve_host_info(&host, port).await
+                    } else {
+                        None
+                    };
+                    if let Some(info) = resolved {
+                        *shared.outpost_geo.lock().await = Some(info);
+                    }
+                }
 
                 // Poll all cores outside any App/Telemetry mutex.
                 let mut results = Vec::with_capacity(targets.len());
@@ -387,14 +420,68 @@ async fn push_federation_telemetry(shared: &Shared, now_ts: i64) {
                 Err(_) => continue,
             }
         };
-        if buckets.is_empty() {
-            continue;
-        }
         let max_seq = buckets
             .iter()
             .map(|b| b.last_seq)
             .max()
             .unwrap_or(since_seq);
+        let outpost_geo = shared.outpost_geo.lock().await.clone();
+        let grant_client_origins: Vec<_> = shared
+            .live_flows
+            .active_client_origins(now_ts)
+            .into_iter()
+            .filter(|o| {
+                job.allowed_endpoints.contains(&o.endpoint_id)
+                    && o.authorization_id
+                        .as_ref()
+                        .is_none_or(|aid| job.allowed_authz.contains(aid))
+            })
+            .collect();
+        let geo_payload = serde_json::json!({
+            "outpost_geo": outpost_geo,
+            "client_origins": grant_client_origins,
+            "observed_ts": now_ts,
+        });
+        let geo_fingerprint = format!(
+            "{}:{}",
+            outpost_geo
+                .as_ref()
+                .map(|g| format!("{:.2},{:.2}", g.lat, g.lon))
+                .unwrap_or_default(),
+            grant_client_origins
+                .iter()
+                .map(|c| format!(
+                    "{}:{}",
+                    c.region_key,
+                    c.authorization_id.as_deref().unwrap_or("")
+                ))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        let prev_fp = {
+            let map = shared.telemetry_push.lock().await;
+            map.get(&job.local_id)
+                .map(|s| s.last_geo_fingerprint.clone())
+                .unwrap_or_default()
+        };
+        let geo_changed = !geo_fingerprint.is_empty() && geo_fingerprint != prev_fp;
+        if buckets.is_empty() && !geo_changed {
+            continue;
+        }
+        let mut events = Vec::new();
+        if outpost_geo.is_some() || !grant_client_origins.is_empty() {
+            events.push(TelemetryEvent {
+                id: format!("geo-presence-{}", job.outpost_instance_id),
+                ts: now_ts,
+                severity: "info".into(),
+                category: "geo_presence".into(),
+                source: "outpost.geo".into(),
+                title: "Outpost GeoIP presence".into(),
+                detail: serde_json::to_string(&geo_payload).ok(),
+                endpoint_id: None,
+                pair_id: Some(job.pair_id.to_string()),
+            });
+        }
         let batch = FederationTelemetryBatch {
             version: TELEMETRY_FEDERATION_VERSION,
             outpost_instance_id: job.outpost_instance_id.clone(),
@@ -403,7 +490,7 @@ async fn push_federation_telemetry(shared: &Shared, now_ts: i64) {
             sent_at: now_ts,
             seq: next_batch_seq,
             buckets,
-            events: Vec::new(),
+            events,
         };
         let outcome =
             federation::push_telemetry(job.origin, job.ca, job.secret, job.pair_id, &batch).await;
@@ -414,6 +501,7 @@ async fn push_federation_telemetry(shared: &Shared, now_ts: i64) {
                 st.status = "ok".into();
                 st.last_pushed_seq = max_seq;
                 st.batch_seq = next_batch_seq;
+                st.last_geo_fingerprint = geo_fingerprint;
                 st.last_ack_at = Some(v2::now_utc());
                 st.accepted_total += ack.accepted_buckets as u64;
                 st.duplicate_total += ack.duplicate_buckets as u64;
@@ -891,6 +979,9 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                 .values()
                 .cloned()
                 .collect();
+            let outpost_geo = shared.outpost_geo.lock().await.clone();
+            let client_origins = shared.live_flows.active_client_origins(now_ts);
+            let online_by_auth = shared.live_flows.online_by_auth();
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert("role".into(), serde_json::json!("outpost"));
                 obj.insert(
@@ -901,6 +992,20 @@ async fn dispatch_v2(shared: &Shared, request: &v2::Request) -> Result<Value, v2
                 obj.insert(
                     "federation_push".into(),
                     serde_json::to_value(push_states).unwrap_or_default(),
+                );
+                if let Some(og) = outpost_geo {
+                    obj.insert(
+                        "outpost_geo".into(),
+                        serde_json::to_value(og).unwrap_or_default(),
+                    );
+                }
+                obj.insert(
+                    "client_origins".into(),
+                    serde_json::to_value(client_origins).unwrap_or_default(),
+                );
+                obj.insert(
+                    "online_by_auth".into(),
+                    serde_json::to_value(online_by_auth).unwrap_or_default(),
                 );
             }
             Ok(snap)
@@ -1131,6 +1236,7 @@ mod v2_commit_tests {
             telemetry: Mutex::new(open_telemetry_store(dir).unwrap()),
             telemetry_push: Mutex::new(BTreeMap::new()),
             live_flows,
+            outpost_geo: Mutex::new(None),
         })
     }
 

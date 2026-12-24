@@ -14,7 +14,8 @@
 //! - Honest scope: captures proxy traffic traversing this Outpost (`PROXY`); client-local
 //!   `DIRECT` and `REJECT` decisions never reach Outpost (`includes_direct_traffic = false`).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,10 +26,39 @@ use ftlnav_ops::local_admin_v2::{
     MAX_LIVE_FLOW_BUFFER_BYTES, MAX_LIVE_FLOW_GRACE_SECS, MIN_LIVE_FLOW_GRACE_SECS,
     sanitize_message,
 };
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use uuid::Uuid;
+
+const CLIENT_ORIGIN_TTL_SECS: i64 = 1_200;
+const MAX_CLIENT_ORIGINS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObservedClientOrigin {
+    pub region_key: String,
+    pub label: String,
+    pub country_code: String,
+    pub country_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    pub source: String,
+    pub endpoint_id: String,
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_id: Option<String>,
+    pub active_connections: u32,
+    pub last_seen_ts: i64,
+}
+
+fn now_unix_secs() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp()
+}
 
 fn utc_now_string() -> String {
     OffsetDateTime::now_utc()
@@ -60,6 +90,7 @@ struct Inner {
     max_bytes: usize,
     events: VecDeque<LiveFlowEvent>,
     online_by_auth: Vec<LiveFlowAuthOnline>,
+    client_origins: BTreeMap<String, ObservedClientOrigin>,
 }
 
 pub struct LiveFlowHub {
@@ -106,6 +137,7 @@ impl LiveFlowHub {
                 max_bytes: MAX_LIVE_FLOW_BUFFER_BYTES,
                 events: VecDeque::new(),
                 online_by_auth: Vec::new(),
+                client_origins: BTreeMap::new(),
             }),
         })
     }
@@ -259,6 +291,122 @@ impl LiveFlowHub {
         }
     }
 
+    pub fn online_by_auth(&self) -> Vec<LiveFlowAuthOnline> {
+        let g = self.inner.lock().expect("live flow mutex poisoned");
+        g.online_by_auth.clone()
+    }
+
+    /// Resolves a connecting proxy client peer IP strictly in memory into city-level coordinates
+    /// and IANA timezone, discarding the raw client IP immediately (never persisted to disk).
+    pub fn observe_client_peer(
+        &self,
+        client_ip: IpAddr,
+        endpoint_id: &str,
+        protocol: &str,
+        authorization_id: Option<&str>,
+        now_ts: i64,
+    ) {
+        let Some(geo_resolver) = &self.geoip else {
+            return;
+        };
+        let Some(geo) = geo_resolver.lookup_ip_info(client_ip) else {
+            return;
+        };
+        let region_key = format!("{}:{}", geo.country_code, geo.city.as_deref().unwrap_or(""));
+        let map_key = format!(
+            "{region_key}|{}|{endpoint_id}|{protocol}",
+            authorization_id.unwrap_or("")
+        );
+        let mut g = self.inner.lock().expect("live flow mutex poisoned");
+        g.client_origins
+            .retain(|_, item| now_ts.saturating_sub(item.last_seen_ts) <= CLIENT_ORIGIN_TTL_SECS);
+        if let Some(existing) = g.client_origins.get_mut(&map_key) {
+            existing.last_seen_ts = now_ts;
+            existing.active_connections = existing.active_connections.saturating_add(1).min(9_999);
+            return;
+        }
+        if g.client_origins.len() >= MAX_CLIENT_ORIGINS
+            && let Some(oldest_key) = g
+                .client_origins
+                .iter()
+                .min_by_key(|(_, v)| v.last_seen_ts)
+                .map(|(k, _)| k.clone())
+        {
+            g.client_origins.remove(&oldest_key);
+        }
+        let label = geo.label();
+        g.client_origins.insert(
+            map_key,
+            ObservedClientOrigin {
+                region_key,
+                label,
+                country_code: geo.country_code,
+                country_name: geo.country_name,
+                city: geo.city,
+                lat: geo.lat,
+                lon: geo.lon,
+                time_zone: geo.time_zone,
+                source: geo.source,
+                endpoint_id: endpoint_id.to_owned(),
+                protocol: protocol.to_owned(),
+                authorization_id: authorization_id.map(ToOwned::to_owned),
+                active_connections: 1,
+                last_seen_ts: now_ts,
+            },
+        );
+    }
+
+    pub fn active_client_origins(&self, now_ts: i64) -> Vec<ObservedClientOrigin> {
+        let mut g = self.inner.lock().expect("live flow mutex poisoned");
+        g.client_origins
+            .retain(|_, item| now_ts.saturating_sub(item.last_seen_ts) <= CLIENT_ORIGIN_TTL_SECS);
+        g.client_origins.values().cloned().collect()
+    }
+
+    /// Scans Linux `/proc/net/tcp` and `/proc/net/tcp6` for ESTABLISHED (`01`) client sockets
+    /// connected to Outpost's configured proxy `bind` ports and geolocates peer IPs in memory.
+    pub fn scan_proc_net_established_peers(
+        &self,
+        bind_ports: &[(u16, String, &'static str)],
+        now_ts: i64,
+    ) {
+        if bind_ports.is_empty() || self.geoip.is_none() {
+            return;
+        }
+        for (path, is_v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            for line in text.lines().skip(1) {
+                let mut cols = line.split_whitespace();
+                let _sl = cols.next();
+                let Some(local_hex) = cols.next() else {
+                    continue;
+                };
+                let Some(rem_hex) = cols.next() else {
+                    continue;
+                };
+                let Some(st_hex) = cols.next() else {
+                    continue;
+                };
+                if st_hex != "01" {
+                    continue;
+                }
+                let Some((_, local_port)) = parse_proc_net_addr(local_hex, is_v6) else {
+                    continue;
+                };
+                let Some((_, ep_id, proto)) = bind_ports.iter().find(|(p, _, _)| *p == local_port)
+                else {
+                    continue;
+                };
+                let Some((rem_ip, _)) = parse_proc_net_addr(rem_hex, is_v6) else {
+                    continue;
+                };
+                self.observe_client_peer(rem_ip, ep_id, proto, None, now_ts);
+            }
+        }
+    }
+
     pub fn record(&self, mut event: LiveFlowEvent) {
         if !self.is_capturing() {
             return;
@@ -403,7 +551,20 @@ where
     tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            // Fast path: zero parsing / zero lock when capture is off or idle.
+            // Privacy-preserving client origin geolocation: extracts ONLY client peer IP + auth UUID
+            // (never touches destination `reqAddr` when live flow capture is off/idle) and discards raw IP.
+            if hub.geoip().is_some()
+                && let Some((client_ip, auth_id)) = extract_client_peer_only(&line, protocol)
+            {
+                hub.observe_client_peer(
+                    client_ip,
+                    &ep,
+                    protocol,
+                    auth_id.as_deref(),
+                    now_unix_secs(),
+                );
+            }
+            // Fast path: zero destination parsing / zero ring buffer lock when capture is off or idle.
             if !hub.is_capturing() {
                 continue;
             }
@@ -437,6 +598,74 @@ fn split_host_port(raw: &str) -> Option<(String, u16)> {
 fn valid_auth_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches('"');
     Uuid::parse_str(trimmed).ok().map(|u| u.to_string())
+}
+
+fn parse_proc_net_addr(hex_addr: &str, is_v6: bool) -> Option<(IpAddr, u16)> {
+    let (ip_hex, port_hex) = hex_addr.split_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    if !is_v6 {
+        if ip_hex.len() != 8 {
+            return None;
+        }
+        let raw = u32::from_str_radix(ip_hex, 16).ok()?;
+        let octets = raw.to_ne_bytes();
+        let le = u32::from_le_bytes(octets);
+        return Some((IpAddr::V4(Ipv4Addr::from(le.to_be_bytes())), port));
+    }
+    if ip_hex.len() != 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for word in 0..4 {
+        let slice = &ip_hex[word * 8..(word + 1) * 8];
+        let w = u32::from_str_radix(slice, 16).ok()?;
+        bytes[word * 4..(word + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let v6 = Ipv6Addr::from(bytes);
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some((IpAddr::V4(v4), port));
+    }
+    Some((IpAddr::V6(v6), port))
+}
+
+/// Extracts ONLY the connecting client peer `(IpAddr, Option<auth_uuid>)` from a Hysteria2 or Xray
+/// stdout line without inspecting or retaining visited target hosts.
+pub fn extract_client_peer_only(line: &str, protocol: &str) -> Option<(IpAddr, Option<String>)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match protocol {
+        "hysteria2" => {
+            let addr_idx = trimmed.find("\"addr\"")?;
+            let after = trimmed[addr_idx + 6..].split_once(':')?.1.trim_start();
+            let token = after.strip_prefix('"')?.split('"').next()?;
+            let (host, _) = split_host_port(token)?;
+            let ip = host.parse::<IpAddr>().ok()?;
+            let auth_id = trimmed.find("\"id\"").and_then(|idx| {
+                let rhs = trimmed[idx + 4..].split_once(':')?.1.trim_start();
+                let id_tok = rhs.strip_prefix('"')?.split('"').next()?;
+                valid_auth_id(id_tok)
+            });
+            Some((ip, auth_id))
+        }
+        "vless_reality" => {
+            let (_, after_from) = trimmed.split_once(" from ")?;
+            let first = after_from.split_whitespace().next()?;
+            let raw_addr = first
+                .strip_prefix("tcp:")
+                .or_else(|| first.strip_prefix("udp:"))
+                .unwrap_or(first);
+            let (host, _) = split_host_port(raw_addr)?;
+            let ip = host.parse::<IpAddr>().ok()?;
+            let auth_id = trimmed
+                .split_once("email:")
+                .and_then(|(_, rhs)| rhs.split_whitespace().next())
+                .and_then(valid_auth_id);
+            Some((ip, auth_id))
+        }
+        _ => None,
+    }
 }
 
 /// Parse Hysteria2 structured JSON (or plain fallback) connection event lines.

@@ -17,9 +17,100 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ftlnav_ops::local_admin_v2::LiveFlowTargetGeo;
+use serde::{Deserialize, Serialize};
 
 const MMDB_METADATA_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
 const MAX_DOMAIN_CACHE: usize = 1024;
+const MAX_IP_CACHE: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedGeoInfo {
+    pub country_code: String,
+    pub country_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    pub source: String,
+}
+
+impl ResolvedGeoInfo {
+    pub fn label(&self) -> String {
+        match &self.city {
+            Some(c) if !c.trim().is_empty() => format!("{c}, {}", self.country_code),
+            _ => format!("{}, {}", self.country_name, self.country_code),
+        }
+    }
+
+    pub fn into_target_geo(self) -> LiveFlowTargetGeo {
+        LiveFlowTargetGeo {
+            country_code: self.country_code,
+            country_name: self.country_name,
+            city: self.city,
+            lat: self.lat,
+            lon: self.lon,
+            source: self.source,
+        }
+    }
+}
+
+pub fn infer_iana_timezone(cc: &str, lon: f64) -> Option<String> {
+    let tz = match cc {
+        "JP" => "Asia/Tokyo",
+        "CN" => "Asia/Shanghai",
+        "HK" => "Asia/Hong_Kong",
+        "TW" => "Asia/Taipei",
+        "SG" => "Asia/Singapore",
+        "KR" => "Asia/Seoul",
+        "GB" => "Europe/London",
+        "IE" => "Europe/Dublin",
+        "DE" => "Europe/Berlin",
+        "NL" => "Europe/Amsterdam",
+        "FR" => "Europe/Paris",
+        "CH" => "Europe/Zurich",
+        "SE" => "Europe/Stockholm",
+        "FI" => "Europe/Helsinki",
+        "IN" => "Asia/Kolkata",
+        "AU" => {
+            if lon < 129.0 {
+                "Australia/Perth"
+            } else if lon < 141.0 {
+                "Australia/Adelaide"
+            } else {
+                "Australia/Sydney"
+            }
+        }
+        "BR" => "America/Sao_Paulo",
+        "CA" => {
+            if lon < -118.0 {
+                "America/Vancouver"
+            } else if lon < -102.0 {
+                "America/Edmonton"
+            } else if lon < -85.0 {
+                "America/Winnipeg"
+            } else {
+                "America/Toronto"
+            }
+        }
+        "US" => {
+            if lon < -140.0 {
+                "Pacific/Honolulu"
+            } else if lon < -114.0 {
+                "America/Los_Angeles"
+            } else if lon < -101.0 {
+                "America/Denver"
+            } else if lon < -85.0 {
+                "America/Chicago"
+            } else {
+                "America/New_York"
+            }
+        }
+        _ => return None,
+    };
+    Some(tz.to_owned())
+}
 
 #[derive(Debug, Clone)]
 enum MmdbValue {
@@ -121,9 +212,12 @@ impl MmdbReader {
         }
     }
 
-    fn lookup(&self, ip: IpAddr) -> Option<LiveFlowTargetGeo> {
+    fn lookup(&self, ip: IpAddr) -> Option<ResolvedGeoInfo> {
         let (bits, start_node): (Vec<bool>, u32) = match ip {
             IpAddr::V4(v4) => {
+                if is_non_public_v4(v4) {
+                    return None;
+                }
                 let mut v = Vec::with_capacity(32);
                 for byte in v4.octets() {
                     for shift in (0..8).rev() {
@@ -133,7 +227,7 @@ impl MmdbReader {
                 (v, self.ipv4_start_node)
             }
             IpAddr::V6(v6) => {
-                if self.ip_version != 6 {
+                if v6.is_loopback() || v6.is_unspecified() || self.ip_version != 6 {
                     return None;
                 }
                 let mut v = Vec::with_capacity(128);
@@ -319,7 +413,7 @@ fn get_map_f64(map: &HashMap<String, MmdbValue>, key: &str) -> Option<f64> {
     }
 }
 
-fn extract_geo_from_mmdb(val: &MmdbValue) -> Option<LiveFlowTargetGeo> {
+fn extract_geo_from_mmdb(val: &MmdbValue) -> Option<ResolvedGeoInfo> {
     let MmdbValue::Map(root) = val else {
         return None;
     };
@@ -349,32 +443,35 @@ fn extract_geo_from_mmdb(val: &MmdbValue) -> Option<LiveFlowTargetGeo> {
         _ => None,
     };
 
-    let (lat, lon) = match root.get("location") {
+    let (lat, lon, mmdb_tz) = match root.get("location") {
         Some(MmdbValue::Map(loc)) => {
+            let tz = get_map_str(loc, "time_zone").map(ToOwned::to_owned);
             match (get_map_f64(loc, "latitude"), get_map_f64(loc, "longitude")) {
                 (Some(la), Some(lo))
                     if (-90.0..=90.0).contains(&la) && (-180.0..=180.0).contains(&lo) =>
                 {
-                    (la, lo)
+                    (la, lo, tz)
                 }
                 _ => {
                     let (_, la, lo) = country_centroid(&country_code)?;
-                    (la, lo)
+                    (la, lo, tz)
                 }
             }
         }
         _ => {
             let (_, la, lo) = country_centroid(&country_code)?;
-            (la, lo)
+            (la, lo, None)
         }
     };
 
-    Some(LiveFlowTargetGeo {
+    let time_zone = mmdb_tz.or_else(|| infer_iana_timezone(&country_code, lon));
+    Some(ResolvedGeoInfo {
         country_code,
         country_name,
         city,
         lat,
         lon,
+        time_zone,
         source: "mmdb".into(),
     })
 }
@@ -419,7 +516,7 @@ fn is_non_public_v4(ip: Ipv4Addr) -> bool {
 
 /// Offline built-in prefix fallback when operator has not yet installed a local GeoLite2 MMDB.
 /// Covers well-known global networks & RIR regional prefixes; returns `None` for private/unknown blocks.
-fn builtin_prefix_lookup(ip: IpAddr) -> Option<LiveFlowTargetGeo> {
+fn builtin_prefix_lookup(ip: IpAddr) -> Option<ResolvedGeoInfo> {
     let IpAddr::V4(v4) = ip else {
         return None;
     };
@@ -456,10 +553,32 @@ fn builtin_prefix_lookup(ip: IpAddr) -> Option<LiveFlowTargetGeo> {
         | [3, _, _, _]
         | [18, _, _, _]
         | [54, _, _, _] => Some(("US", "United States", Some("US Cloud"), 39.04, -77.49)),
+        // China major Telecom / Unicom / Mobile / CERNET blocks
+        [36, _, _, _]
+        | [39, 64..=191, _, _]
+        | [42, 48..=95, _, _]
+        | [58..=61, _, _, _]
+        | [101, 64..=103, _, _]
+        | [106, _, _, _]
+        | [110..=118, _, _, _]
+        | [120..=125, _, _, _]
+        | [139, 196..=227, _, _]
+        | [140, 205..=207, _, _]
+        | [171, 8..=47, _, _]
+        | [175, 0..=45, _, _]
+        | [180, 96..=175, _, _]
+        | [182..=183, _, _, _]
+        | [202, 96..=127, _, _]
+        | [210, 5..=83, _, _]
+        | [211, 64..=167, _, _]
+        | [218..=223, _, _, _] => Some(("CN", "China", Some("China"), 31.23, 121.47)),
         // Japan / APNIC East Asia blocks
-        [133, _, _, _] | [210, 128..=191, _, _] | [126, _, _, _] | [153, 120..=255, _, _] => {
-            Some(("JP", "Japan", Some("Tokyo"), 35.68, 139.69))
-        }
+        [133, _, _, _]
+        | [210, 128..=191, _, _]
+        | [126, _, _, _]
+        | [153, 120..=255, _, _]
+        | [168, 138, _, _]
+        | [140, 238, _, _] => Some(("JP", "Japan", Some("Tokyo"), 35.68, 139.69)),
         // Singapore / SE Asia blocks
         [103, 1..=63, _, _] | [119, 73..=75, _, _] => {
             Some(("SG", "Singapore", Some("Singapore"), 1.35, 103.82))
@@ -478,23 +597,27 @@ fn builtin_prefix_lookup(ip: IpAddr) -> Option<LiveFlowTargetGeo> {
         | [64..=76, _, _, _]
         | [96..=99, _, _, _]
         | [104..=108, _, _, _]
+        | [129, 146, _, _]
+        | [150, 136, _, _]
         | [192, 220, _, _]
         | [198, 104, _, _] => Some(("US", "United States", Some("Los Angeles"), 34.05, -118.24)),
         _ => None,
     };
-    hit.map(|(cc, cname, city, lat, lon)| LiveFlowTargetGeo {
+    hit.map(|(cc, cname, city, lat, lon)| ResolvedGeoInfo {
         country_code: cc.into(),
         country_name: cname.into(),
         city: city.map(ToOwned::to_owned),
         lat,
         lon,
+        time_zone: infer_iana_timezone(cc, lon),
         source: "builtin_prefix".into(),
     })
 }
 
 pub struct GeoIpResolver {
     mmdb: Option<MmdbReader>,
-    domain_cache: Mutex<HashMap<String, Option<LiveFlowTargetGeo>>>,
+    ip_cache: Mutex<HashMap<IpAddr, Option<ResolvedGeoInfo>>>,
+    domain_cache: Mutex<HashMap<String, Option<ResolvedGeoInfo>>>,
 }
 
 impl GeoIpResolver {
@@ -503,10 +626,31 @@ impl GeoIpResolver {
         if let Some(p) = explicit_path {
             candidates.push(p.to_path_buf());
         }
-        candidates.push(state_dir.join("GeoLite2-City.mmdb"));
-        candidates.push(state_dir.join("GeoLite2-Country.mmdb"));
-        candidates.push(PathBuf::from("/usr/share/GeoIP/GeoLite2-City.mmdb"));
-        candidates.push(PathBuf::from("/usr/share/GeoIP/GeoLite2-Country.mmdb"));
+        for name in [
+            "GeoLite2-City.mmdb",
+            "dbip-city-lite.mmdb",
+            "GeoLite2-Country.mmdb",
+        ] {
+            candidates.push(state_dir.join(name));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let user_geo = PathBuf::from(home).join(".local/share/GeoIP");
+            for name in [
+                "GeoLite2-City.mmdb",
+                "dbip-city-lite.mmdb",
+                "GeoLite2-Country.mmdb",
+            ] {
+                candidates.push(user_geo.join(name));
+            }
+        }
+        for name in [
+            "/usr/share/GeoIP/GeoLite2-City.mmdb",
+            "/usr/share/GeoIP/dbip-city-lite.mmdb",
+            "/usr/share/GeoIP/GeoLite2-Country.mmdb",
+            "/var/lib/GeoIP/GeoLite2-City.mmdb",
+        ] {
+            candidates.push(PathBuf::from(name));
+        }
 
         let mut loaded = None;
         for cand in candidates {
@@ -519,6 +663,7 @@ impl GeoIpResolver {
         }
         Arc::new(Self {
             mmdb: loaded,
+            ip_cache: Mutex::new(HashMap::new()),
             domain_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -531,26 +676,38 @@ impl GeoIpResolver {
         if let Ok(mut g) = self.domain_cache.lock() {
             g.clear();
         }
-    }
-
-    pub fn lookup_ip(&self, ip: IpAddr) -> Option<LiveFlowTargetGeo> {
-        if let Some(reader) = &self.mmdb
-            && let Some(geo) = reader.lookup(ip)
-        {
-            return Some(geo);
+        if let Ok(mut g) = self.ip_cache.lock() {
+            g.clear();
         }
-        builtin_prefix_lookup(ip)
     }
 
-    /// Resolves a live flow target host (`IP` or `domain`) strictly offline using local MMDB/prefix
-    /// table and bounded local OS resolver cache (<=80ms timeout, zero external GeoIP APIs).
-    pub async fn resolve_target(&self, host: &str, port: u16) -> Option<LiveFlowTargetGeo> {
+    pub fn lookup_ip_info(&self, ip: IpAddr) -> Option<ResolvedGeoInfo> {
+        if let Ok(g) = self.ip_cache.lock()
+            && let Some(cached) = g.get(&ip)
+        {
+            return cached.clone();
+        }
+        let resolved = if let Some(reader) = &self.mmdb {
+            reader.lookup(ip).or_else(|| builtin_prefix_lookup(ip))
+        } else {
+            builtin_prefix_lookup(ip)
+        };
+        if let Ok(mut g) = self.ip_cache.lock() {
+            if g.len() >= MAX_IP_CACHE {
+                g.clear();
+            }
+            g.insert(ip, resolved.clone());
+        }
+        resolved
+    }
+
+    pub async fn resolve_host_info(&self, host: &str, port: u16) -> Option<ResolvedGeoInfo> {
         let trimmed = host.trim();
         if trimmed.is_empty() {
             return None;
         }
         if let Ok(ip) = trimmed.parse::<IpAddr>() {
-            return self.lookup_ip(ip);
+            return self.lookup_ip_info(ip);
         }
         let key = trimmed.to_ascii_lowercase();
         if let Ok(g) = self.domain_cache.lock()
@@ -559,9 +716,8 @@ impl GeoIpResolver {
             return cached.clone();
         }
 
-        // Fast bounded local OS resolver lookup (Outpost already resolved this host for the proxy connection)
         let resolved_ip = tokio::time::timeout(
-            Duration::from_millis(80),
+            Duration::from_millis(120),
             tokio::net::lookup_host((trimmed, port)),
         )
         .await
@@ -570,7 +726,7 @@ impl GeoIpResolver {
         .and_then(|mut iter| iter.find(|sa| sa.is_ipv4()).or_else(|| iter.next()))
         .map(|sa| sa.ip());
 
-        let result = resolved_ip.and_then(|ip| self.lookup_ip(ip));
+        let result = resolved_ip.and_then(|ip| self.lookup_ip_info(ip));
         if let Ok(mut g) = self.domain_cache.lock() {
             if g.len() >= MAX_DOMAIN_CACHE {
                 g.clear();
@@ -578,6 +734,14 @@ impl GeoIpResolver {
             g.insert(key, result.clone());
         }
         result
+    }
+
+    /// Resolves a live flow target host (`IP` or `domain`) strictly offline using local MMDB/prefix
+    /// table and bounded local OS resolver cache (<=120ms timeout, zero external GeoIP APIs).
+    pub async fn resolve_target(&self, host: &str, port: u16) -> Option<LiveFlowTargetGeo> {
+        self.resolve_host_info(host, port)
+            .await
+            .map(ResolvedGeoInfo::into_target_geo)
     }
 }
 
