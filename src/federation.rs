@@ -79,6 +79,55 @@ pub struct State {
     pub locally_revoked: BTreeSet<Uuid>,
 }
 
+impl State {
+    pub fn revision_fingerprint(&self) -> serde_json::Value {
+        let pairs: Vec<_> = self
+            .pairs
+            .iter()
+            .map(|(id, pair)| {
+                let entries: Vec<_> = pair
+                    .entries
+                    .iter()
+                    .map(|(authz_id, entry)| {
+                        (
+                            authz_id,
+                            entry.desired.grant_id,
+                            entry.desired.endpoint_id,
+                            entry.desired.state,
+                            entry.desired.generation,
+                            &entry.credential,
+                            entry.terminal,
+                        )
+                    })
+                    .collect();
+                serde_json::json!({
+                    "id": id,
+                    "origin": pair.origin,
+                    "hub_id": pair.hub_id,
+                    "attempt_id": pair.attempt_id,
+                    "token": pair.token.0,
+                    "ca_file": pair.ca_file,
+                    "invitation": pair.invitation.as_ref().map(|s| &s.0),
+                    "remote": pair.remote,
+                    "grant": pair.grant,
+                    "local_revoke": pair.local_revoke,
+                    "proven_termination": pair.proven_termination,
+                    "error": pair.error,
+                    "remote_approved": pair.remote_approved,
+                    "endpoint_revision": pair.endpoint_revision,
+                    "advertised": pair.advertised,
+                    "terminal_ids": pair.terminal_ids,
+                    "entries": entries,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "locally_revoked": self.locally_revoked,
+            "pairs": pairs,
+        })
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Pair {
     pub origin: String,
