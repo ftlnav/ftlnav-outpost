@@ -61,10 +61,12 @@ impl App {
     }
 
     /// Deterministic revision digest over authoritative Outpost config and
-    /// SQLite federation/pair state. Any CLI or v2 mutation advances this revision.
+    /// federation/pair domain state (excluding volatile background sync
+    /// timestamps and rolling lease deadlines). Any CLI/v2 mutation or
+    /// meaningful federation change immediately advances this revision.
     pub(crate) fn state_revision(&self) -> String {
         let cfg = serde_json::to_vec(&self.config).unwrap_or_default();
-        let state = serde_json::to_vec(&self.state).unwrap_or_default();
+        let state = serde_json::to_vec(&self.state.revision_fingerprint()).unwrap_or_default();
         v2::revision_hash(&[b"outpost-v2", &cfg, &state])
     }
 
@@ -978,6 +980,88 @@ mod tests {
         assert_eq!(ep_impact.diff["neighbor_restarted"], false);
         assert_eq!(ep_impact.diff["target_restarted"], false);
         assert_eq!(ep_impact.diff["config_digest"], app.config_digest());
+
+        // Volatile background sync timestamps (last_contact, rolling lease expiry) must NOT drift state_revision,
+        // whereas real grant/credential/config changes MUST advance state_revision!
+        let mut app = app;
+        let hub_id = Uuid::new_v4();
+        let pair_id = Uuid::new_v4();
+        let grant_id = Uuid::new_v4();
+        let authz_id = Uuid::new_v4();
+        let mut pair = crate::federation::Pair::new(
+            "https://hub.example.test:8443".into(),
+            hub_id,
+            ftlnav_spec::Secret("22".repeat(32)),
+            None,
+        )
+        .unwrap();
+        pair.remote = Some(ftlnav_spec::PairStatus {
+            version: ftlnav_spec::VERSION,
+            hub_id,
+            outpost_id: app.config.instance_id,
+            pair_id,
+            status: PairState::Active,
+            comparison_code: "123456".into(),
+            pending_until: now() + 3600,
+            hub_approved: true,
+            grant_confirmed: true,
+        });
+        pair.grant = Some(ftlnav_spec::Grant {
+            pair_id,
+            grant_id,
+            revision: 1,
+            enabled: true,
+            allowed_endpoint_ids: vec![ep_id],
+            max_authorizations: 16,
+            expires_at: now() + 86_400,
+        });
+        pair.remote_approved = true;
+        pair.last_contact = Some(now());
+        pair.acknowledged_revision = 1;
+        pair.entries.insert(
+            authz_id,
+            crate::federation::Entry {
+                desired: ftlnav_spec::DesiredAuthorization {
+                    authz_id,
+                    grant_id,
+                    endpoint_id: ep_id,
+                    state: ftlnav_spec::DesiredState::Active,
+                    generation: 1,
+                    expires_at: now() + 300,
+                },
+                credential: Some(ftlnav_spec::ProxyCredential::Hysteria2 {
+                    password: ftlnav_spec::Secret("33".repeat(32)),
+                }),
+                terminal: false,
+                expiry: now() + 60,
+                terminated_at: None,
+            },
+        );
+        app.state.pairs.insert(pair_id, pair);
+        let rev_base = app.state_revision();
+
+        // Simulate 15s background sync advancing last_contact, acknowledged_revision, and lease deadlines:
+        {
+            let p = app.state.pairs.get_mut(&pair_id).unwrap();
+            p.last_contact = Some(now() + 15);
+            p.acknowledged_revision = 2;
+            let e = p.entries.get_mut(&authz_id).unwrap();
+            e.desired.expires_at += 60;
+            e.expiry += 15;
+        }
+        assert_eq!(app.state_revision(), rev_base);
+
+        // Real domain change (generation bump) advances state_revision immediately:
+        app.state
+            .pairs
+            .get_mut(&pair_id)
+            .unwrap()
+            .entries
+            .get_mut(&authz_id)
+            .unwrap()
+            .desired
+            .generation = 2;
+        assert_ne!(app.state_revision(), rev_base);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
